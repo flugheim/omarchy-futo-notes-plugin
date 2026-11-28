@@ -6,7 +6,8 @@ Reads a JSON request from stdin (one line only):
     {"serverUrl": "https://notes.example.com", "password": "..."}              # sync (read)
     {"serverUrl": "...", "password": "...", "action": "create", "path": "...", "content": "..."}
     {"serverUrl": "...", "password": "...", "action": "update", "id": "...", "version": "3", "path": "...", "content": "..."}
-    {"serverUrl": "...", "password": "...", "action": "delete", "id": "...", "version": "3"}
+    {"serverUrl": "...", "password": "...", "action": "delete", "id": "...", "version": "4"}
+    {"serverUrl": "...", "action": "keyring-check"}                            # is a password stored?
 
 Writes a JSON response to stdout:
     {"ok": true, "notes": [...]}
@@ -29,6 +30,7 @@ import urllib.error
 import urllib.request
 
 try:
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 except ImportError:
     print(json.dumps({
@@ -70,6 +72,54 @@ def keyring_lookup(server_url):
     except Exception:
         pass
     return ""
+
+
+# --------------------------------------------------------------------------
+# Session cache
+#
+# Signing in is rate limited (10 attempts per minute), and the panel runs the
+# helper once per action, so caching the session token keeps normal use — a
+# refresh plus a few checkbox toggles — well below the limit.
+# --------------------------------------------------------------------------
+
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state",
+                         "omarchy", "settings")
+SESSION_FILE = os.path.join(STATE_DIR, "futo-notes-session.json")
+
+
+def load_session(server_url):
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("serverUrl") == server_url and data.get("token"):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_session(server_url, token, collection_id):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = SESSION_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({
+                "serverUrl": server_url,
+                "token": token,
+                "collectionId": collection_id,
+            }, f)
+        os.replace(tmp, SESSION_FILE)
+    except Exception:
+        # A missing cache only costs one extra login.
+        pass
+
+
+def clear_session():
+    try:
+        os.unlink(SESSION_FILE)
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -218,6 +268,30 @@ def parse_blob_batch(data, keys):
     return blobs
 
 
+def fetch_blobs(base, token, keys):
+    blobs = {}
+    pending = list(keys)
+    while pending:
+        progress = False
+        missing = []
+        for i in range(0, len(pending), 200):
+            chunk = pending[i:i + 200]
+            raw = request("POST", base + "/api/blobs/batch", token=token,
+                          body={"keys": chunk}, raw=True)
+            found = parse_blob_batch(raw, chunk)
+            blobs.update(found)
+            for key in chunk:
+                if key in found:
+                    progress = True
+                else:
+                    missing.append(key)
+        if not progress:
+            # The rest is missing or not ours; retrying would loop forever.
+            break
+        pending = missing
+    return blobs
+
+
 # --------------------------------------------------------------------------
 # Session: login + unwrap vault key + pick vault
 # --------------------------------------------------------------------------
@@ -228,6 +302,18 @@ def connect(server_url, password):
     Returns (token, vault_key, collection_id) or raises HttpError/ValueError.
     """
     base = server_url.rstrip("/")
+
+    session = load_session(base)
+    if session.get("token") and session.get("collectionId"):
+        try:
+            return open_vault(base, session["token"], session["collectionId"],
+                              password)
+        except HttpError as e:
+            # Only an expired token warrants a fresh login; a 5xx should not
+            # silently clear the cache.
+            if not str(e).startswith("HTTP 401"):
+                raise
+            clear_session()
 
     # 1. Learn auth mode (also validates the URL).
     root = request("GET", base + "/")
@@ -248,6 +334,11 @@ def connect(server_url, password):
     if not collection_id:
         raise ValueError("Server returned no collection.")
 
+    save_session(base, token, collection_id)
+    return open_vault(base, token, collection_id, password)
+
+
+def open_vault(base, token, collection_id, password):
     # 4. Read + unwrap the vault key.
     key_resp = request("GET", base + "/api/collections/%s/key" % collection_id,
                        token=token)
@@ -258,7 +349,10 @@ def connect(server_url, password):
             "device first so it creates the vault key."
         )
 
-    vault_key = unwrap_vault_key(key_material, password)
+    try:
+        vault_key = unwrap_vault_key(key_material, password)
+    except InvalidTag:
+        raise ValueError("Wrong password — could not unwrap the vault key.")
     return token, vault_key, collection_id
 
 
@@ -281,13 +375,10 @@ def sync(server_url, password):
     live = [o for o in objects if not o.get("deleted") and o.get("blob_key")]
     keys = [o["blob_key"] for o in live]
 
-    # 6. Download blobs (batched, 200 at a time).
-    blobs = {}
-    for i in range(0, len(keys), 200):
-        chunk = keys[i:i + 200]
-        raw = request("POST", base + "/api/blobs/batch", token=token,
-                      body={"keys": chunk}, raw=True)
-        blobs.update(parse_blob_batch(raw, chunk))
+    # 6. Download blobs (batched, 200 at a time). A batch can leave blobs out
+    # to stay under the 32 MiB response cap, so keep asking for the missing
+    # ones until a round stops making progress.
+    blobs = fetch_blobs(base, token, keys)
 
     # 7. Decrypt each blob into a note.
     notes = []
@@ -323,7 +414,7 @@ def sync(server_url, password):
             "updatedAt": obj.get("updated_at"),
         })
 
-    notes.sort(key=lambda n: (n.get("updatedAt") or ""), reverse=True)
+    notes.sort(key=lambda n: str(n.get("updatedAt") or ""), reverse=True)
     return {"ok": True, "notes": notes}
 
 
@@ -392,6 +483,18 @@ def main():
 
     if not server_url:
         print(json.dumps({"ok": False, "error": "No server URL configured."}))
+        return
+
+    if not server_url.lower().startswith(("http://", "https://")):
+        print(json.dumps({
+            "ok": False,
+            "error": "The sync server URL must start with http:// or https://.",
+        }))
+        return
+
+    # The panel only asks whether a password is stored; never sync for that.
+    if action == "keyring-check":
+        print(json.dumps({"ok": bool(keyring_lookup(server_url))}))
         return
 
     # Store a freshly entered password in the keyring.

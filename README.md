@@ -20,8 +20,11 @@ Panel.qml  ──runs──▶  futo-notes-sync.py  ──HTTPS──▶  your s
 ```
 
 - `futo-notes-sync.py` — logs in, unwraps the vault key, downloads and decrypts
-  every note, and prints JSON. It also reads/writes the password in the keyring.
-- `Panel.qml` — the panel UI: setup form, notes list, note detail.
+  every note, and prints JSON. It also reads/writes the password in the keyring
+  and caches the session token.
+- `Panel.qml` — the panel UI: setup form, notes list, note detail, editor.
+- `NoteContent.qml` — renders note text and checklists, shared by the detail
+  view and the editor preview.
 - `BarWidget.qml` — the bar icon and note counter.
 - `NoteRow.qml` — one row in the notes list.
 
@@ -49,7 +52,7 @@ a frame of `[version][path length][path][content]`.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/<you>/omarchy-futo-notes-plugin.git --enable
+omarchy plugin add https://github.com/flugheim/omarchy-futo-notes-plugin.git --enable
 ```
 
 Or from a local checkout:
@@ -90,6 +93,12 @@ editor. Hover an icon to see what it does:
 | 󰓦 | Connect & sync |
 | 󰖟 | Test connection |
 | 󰍃 | Log out — clears the saved password and settings |
+| ☐ | Insert a checklist item (`- [ ]`) |
+| • | Insert a bullet list |
+| 1. | Insert a numbered list |
+| # | Insert a heading |
+| B / I | Bold / italic |
+| ☰ / ✎ | Preview the formatting / go back to editing |
 
 Bar interactions:
 
@@ -97,11 +106,31 @@ Bar interactions:
 - **Middle click** — re-sync
 - **Right click** — open/close the panel
 
+## Writing notes
+
+The editor writes Markdown, so notes stay readable in FUTO Notes and in any
+other editor.
+
+- **Checklists** — click ☐ (or type `- [ ]`) to start a task. Pressing Enter
+  continues the list, and Enter on an empty task ends it.
+- **Lists and headings** — the toolbar inserts `- `, `1. ` and `## ` at the
+  start of the line. Clicking the same button again removes the prefix.
+- **Bold and italic** — select text and press **B** or **I**.
+- **Preview** — ☰ renders the note the way the detail view shows it, including
+  working checkboxes. ✎ returns to the source.
+- **Ctrl+S** saves, **Esc** leaves the editor.
+
+In the note detail view, click a checkbox to toggle it; the change is saved
+automatically after a short pause.
+
 ## Security notes
 
 - The password is stored in the system keyring via `secret-tool`, never in a
   plain file. The server URL and cached note count live in
   `~/.local/state/omarchy/settings/futo-notes.json`.
+- The session token (not the password) is cached in
+  `~/.local/state/omarchy/settings/futo-notes-session.json` with mode `0600`,
+  so toggling checkboxes does not sign in again on every save.
 - Decryption happens locally. The server only ever sees ciphertext.
 - As the FUTO Notes docs explain, the sync password is also the login password,
   so whoever runs the server can read requests to it. Self-host it somewhere you
@@ -116,6 +145,8 @@ Bar interactions:
 | `Wrong sync password` | The vault key could not be decrypted — check the password. |
 | `This vault has no key yet` | Connect the FUTO Notes app on a device first so it creates the vault key. |
 | `No password saved` | Open settings and enter the password. |
+| `HTTP 429` | The server rate limited sign-ins. The plugin caches the session; if it persists, wait a minute and retry. |
+| `version conflict` | The note changed on another device. Hit refresh; the edit was not applied. |
 
 If the helper reports a missing package, install `python-cryptography`.
 
@@ -127,7 +158,7 @@ Validate a checkout before installing:
 omarchy plugin validate ./omarchy-futo-notes-plugin
 ```
 
-After editing, copy the files into `~/.config/omarchy/plugins/futo-notes/` and
+After editing, copy the files into `~/.config/omarchy/plugins/flugheim.futo-notes/` and
 run `omarchy-restart-shell`, then check the log:
 
 ```bash

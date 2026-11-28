@@ -21,7 +21,11 @@ Panel {
   // ---------------------------------------------------------------- paths
   readonly property string home: Quickshell.env("HOME")
   readonly property string settingsPath: home + "/.local/state/omarchy/settings/futo-notes.json"
-  readonly property string scriptPath: home + "/.config/omarchy/plugins/flugheim.futo-notes/futo-notes-sync.py"
+  readonly property string sessionPath: home + "/.local/state/omarchy/settings/futo-notes-session.json"
+  // Resolved next to this file, so the panel works no matter what the plugin
+  // directory is called (id-based installs, local checkouts, …).
+  readonly property string scriptPath:
+    decodeURIComponent(String(Qt.resolvedUrl("futo-notes-sync.py")).replace(/^file:\/\//, ""))
 
   // ---------------------------------------------------------------- state
   property var settings: ({})
@@ -41,12 +45,20 @@ Panel {
   property string editorPath: ""
   property string editorContent: ""
   property string editorError: ""
+  property bool editorPreview: false
+  // Parsed only while the preview is shown, so typing stays cheap.
+  readonly property var editorBlocks:
+    root.editorPreview ? root.parseContentBlocks(root.editorContent) : []
+
+  // Delete is a two-click action so a stray click cannot lose a note.
+  property bool confirmDelete: false
 
   // Detail view state
   property var selectedNote: null
   property var contentBlocks: []
 
   onSelectedNoteChanged: {
+    root.confirmDelete = false
     if (root.selectedNote) {
       root.loadContentBlocks()
     } else {
@@ -134,10 +146,24 @@ Panel {
   // ---------------------------------------------------------------- editor actions
   function newNote() {
     editingNote = null
-    editorPath = "Untitled.md"
+    editorPath = uniqueUntitledPath()
     editorContent = ""
     editorError = ""
+    editorPreview = false
+    confirmDelete = false
     editorOpen = true
+  }
+
+  // "Untitled.md", "Untitled 2.md", … so two new notes never collide.
+  function uniqueUntitledPath() {
+    var taken = ({})
+    for (var i = 0; i < root.notes.length; i++) taken[root.notes[i].path] = true
+    if (!taken["Untitled.md"]) return "Untitled.md"
+    for (var n = 2; n < 1000; n++) {
+      var candidate = "Untitled " + n + ".md"
+      if (!taken[candidate]) return candidate
+    }
+    return "Untitled.md"
   }
 
   function editNote(note) {
@@ -145,6 +171,8 @@ Panel {
     editorPath = note.path || ""
     editorContent = note.content || ""
     editorError = ""
+    editorPreview = false
+    confirmDelete = false
     editorOpen = true
   }
 
@@ -154,6 +182,8 @@ Panel {
     editorPath = ""
     editorContent = ""
     editorError = ""
+    editorPreview = false
+    confirmDelete = false
   }
 
   function saveNote() {
@@ -192,46 +222,69 @@ Panel {
     runSync({
       action: "delete",
       id: note.id,
-      version: Number(note.version || 0),
+      // The server wants the next version on deletes too.
+      version: Number(note.version || 0) + 1,
     })
+  }
+
+  function requestDelete() {
+    if (!root.confirmDelete) {
+      root.confirmDelete = true
+      confirmTimer.restart()
+      return
+    }
+    confirmTimer.stop()
+    root.confirmDelete = false
+    root.deleteNote()
+  }
+
+  Timer {
+    id: confirmTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.confirmDelete = false
   }
 
   // ---------------------------------------------------------------- content blocks (checkbox support)
 
   function parseContentBlocks(content) {
-    var TASK_RE = /^(\s*)- \[([ x])\] (.*)$/
+    // Accept -, * and + bullets and both [x] and [X]; a missing space before
+    // the text still counts as a task.
+    var TASK_RE = /^(\s*)[-*+] \[([ xX])\] ?(.*)$/
     var blocks = []
-    var lines = String(content || "").split("\n")
-    var currentText = ""
-    var currentTasks = null
+    var textLines = []
+    var tasks = null
 
     function flushText() {
-      if (currentText !== "") {
-        blocks.push({ type: "text", text: currentText })
-        currentText = ""
+      if (textLines.length > 0) {
+        var blockText = textLines.join("\n")
+        // A block of only blank lines has nothing to show; skipping it keeps
+        // empty notes from turning into a single newline.
+        if (blockText.trim() !== "") blocks.push({ type: "text", text: blockText })
+        textLines = []
       }
     }
     function flushTasks() {
-      if (currentTasks && currentTasks.items.length > 0) {
-        blocks.push(currentTasks)
-      }
-      currentTasks = null
+      if (tasks && tasks.items.length > 0) blocks.push(tasks)
+      tasks = null
     }
 
+    // Drop trailing blank lines first: otherwise every save grows the note by
+    // one empty line, because the trailing "\n" becomes its own text block.
+    var lines = String(content || "").replace(/(\r?\n)+$/, "").split("\n")
     for (var i = 0; i < lines.length; i++) {
-      var line = lines[i]
-      var m = line.match(TASK_RE)
+      var m = lines[i].match(TASK_RE)
       if (m) {
         flushText()
-        if (!currentTasks) currentTasks = { type: "tasks", items: [] }
-        currentTasks.items.push({
-          checked: m[2] === "x",
+        if (!tasks) tasks = { type: "tasks", items: [] }
+        tasks.items.push({
+          checked: m[2].toLowerCase() === "x",
           text: m[3],
           indent: m[1],
         })
       } else {
         flushTasks()
-        currentText += line + "\n"
+        textLines.push(lines[i])
       }
     }
     flushText()
@@ -240,21 +293,59 @@ Panel {
   }
 
   function serializeBlocks(blocks) {
-    var out = ""
+    var out = []
     for (var i = 0; i < blocks.length; i++) {
       var b = blocks[i]
       if (b.type === "text") {
-        out += b.text
-        if (!b.text.endsWith("\n")) out += "\n"
+        out.push(b.text)
       } else if (b.type === "tasks") {
         for (var j = 0; j < b.items.length; j++) {
           var it = b.items[j]
-          var marker = it.checked ? "[x]" : "[ ]"
-          out += it.indent + "- " + marker + " " + it.text + "\n"
+          out.push(it.indent + "- " + (it.checked ? "[x]" : "[ ]") + " " + it.text)
         }
       }
     }
-    return out
+    if (out.length === 0) return ""
+    return out.join("\n") + "\n"
+  }
+
+  // ---------------------------------------------------------------- editor formatting
+  // Markdown stays the source of truth; these helpers only insert markup at
+  // the cursor or around the selection, so notes stay readable everywhere.
+
+  function insertLinePrefix(prefix) {
+    var ta = editorTextArea
+    var pos = ta.cursorPosition
+    var start = ta.text.lastIndexOf("\n", pos - 1) + 1
+    // Pressing the same button twice removes the prefix again.
+    if (ta.text.slice(start, start + prefix.length) === prefix) {
+      ta.remove(start, start + prefix.length)
+      ta.cursorPosition = Math.max(start, pos - prefix.length)
+    } else {
+      ta.insert(start, prefix)
+      ta.cursorPosition = pos + prefix.length
+    }
+    ta.forceActiveFocus()
+  }
+
+  function wrapSelection(marker) {
+    var ta = editorTextArea
+    var s = ta.selectionStart
+    var e = ta.selectionEnd
+    if (s === e) {
+      ta.insert(ta.cursorPosition, marker + marker)
+      ta.cursorPosition -= marker.length
+    } else {
+      var sel = ta.text.slice(s, e)
+      ta.remove(s, e)
+      ta.insert(s, marker + sel + marker)
+      ta.select(s + marker.length, e + marker.length)
+    }
+    ta.forceActiveFocus()
+  }
+
+  function togglePreview() {
+    root.editorPreview = !root.editorPreview
   }
 
   function loadContentBlocks() {
@@ -300,11 +391,29 @@ Panel {
   // handles exactly one request per run, so it has to wait for the next one.
   property var queuedPayload: null
 
+  function noteById(id) {
+    if (root.selectedNote && root.selectedNote.id === id) return root.selectedNote
+    if (root.editingNote && root.editingNote.id === id) return root.editingNote
+    for (var i = 0; i < root.notes.length; i++) {
+      if (root.notes[i].id === id) return root.notes[i]
+    }
+    return null
+  }
+
   function runSync(payload) {
     // Every request needs the server URL; write actions don't repeat it.
     var request = Object.assign({}, payload)
     if (!request.serverUrl && root.settings.serverUrl)
       request.serverUrl = String(root.settings.serverUrl)
+    // An update must name the note's next version. Resolve it when the
+    // request is actually sent, not when it was queued, so a save that waits
+    // behind another save still carries a valid number.
+    if (request.action === "update") {
+      var note = root.noteById(request.id)
+      request.version = note
+        ? Number(note.version || 0) + 1
+        : Number(request.version || 1)
+    }
     if (syncProc.running) {
       queuedPayload = request
       return
@@ -366,8 +475,20 @@ Panel {
         editorPath = ""
         editorContent = ""
         editorError = ""
+        editorPreview = false
         errorMessage = ""
         statusMessage = "Saved."
+        // Keep the in-memory version in step with the server. Without this the
+        // next checkbox toggle would resend version + 1 and hit a 409.
+        var obj = res.object || {}
+        var objVersion = Number(obj.version || 0)
+        if (obj.id && objVersion > 0) {
+          if (root.selectedNote && obj.id === root.selectedNote.id)
+            root.selectedNote.version = objVersion
+          for (var i = 0; i < root.notes.length; i++) {
+            if (root.notes[i].id === obj.id) root.notes[i].version = objVersion
+          }
+        }
         if (!root.skipRefresh) {
           selectedNote = null
           refresh()
@@ -396,6 +517,9 @@ Panel {
         settings = Object.assign({}, settings, { lastError: errorMessage })
         persistSettings()
       }
+      // A version conflict means our copy is stale: pull a fresh snapshot
+      // instead of leaving the note in an unsavable state.
+      if (String(res.error || "").indexOf("version conflict") !== -1) root.refresh()
     }
   }
 
@@ -421,22 +545,24 @@ Panel {
 
   property string testPayload: ""
 
-  // Process to lookup password from keyring when panel loads
+  // Process to lookup password from keyring when panel loads. Only asks the
+  // helper whether a password is stored — it must not run a full sync.
   Process {
     id: keyringLookup
     command: ["python3", root.scriptPath]
     stdinEnabled: true
-    onStarted: write(JSON.stringify({ serverUrl: formUrl }) + "\n")
+    onStarted: write(JSON.stringify({
+      action: "keyring-check",
+      serverUrl: root.formUrl,
+    }) + "\n")
     stdout: StdioCollector { waitForEnd: true
       onStreamFinished: {
         var res = ({})
         try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
-        // A successful sync means a usable password is already in the keyring.
         root.passwordStored = res.ok === true
       }
     }
     stderr: StdioCollector { waitForEnd: true }
-    onExited: { }
   }
 
   function testConnection() {
@@ -466,6 +592,7 @@ Panel {
     persistSettings()
     showSettings = true
     deleteProc.running = true
+    sessionDelete.running = true
   }
 
   // ---------------------------------------------------------------- processes
@@ -532,6 +659,12 @@ Panel {
     command: ["secret-tool", "clear", "service", "futo-notes"]
   }
 
+  // Forget the cached session token as well.
+  Process {
+    id: sessionDelete
+    command: ["rm", "-f", root.sessionPath]
+  }
+
   ShellIpc {
     target: root.ipcTarget
     function open(): void { root.openFromHotkey() }
@@ -557,6 +690,10 @@ Panel {
       id: keyCatcher
       implicitHeight: col.implicitHeight
       anchors.fill: parent
+      // PanelKeyCatcher grabs keys before the focused item. While a text
+      // field or the editor owns the keyboard, let the keys through —
+      // otherwise Space, Enter, arrows and "x" never reach the field.
+      blocked: root.editorOpen || urlField.activeFocus || passwordField.activeFocus
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -685,6 +822,7 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
               }
               TextField {
+                id: urlField
                 width: parent.width
                 text: root.formUrl
                 placeholderText: "https://notes.example.com"
@@ -703,6 +841,7 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
               }
               TextField {
+                id: passwordField
                 width: parent.width
                 text: root.formPassword
                 placeholderText: "The password that decrypts your notes"
@@ -843,14 +982,24 @@ Panel {
                 PanelActionButton {
                   visible: root.editingNote !== null
                   iconText: "󰆴"
-                  tooltipText: "Delete note"
+                  tooltipText: root.confirmDelete ? "Click again to delete" : "Delete note"
                   hoverColor: Commons.Color.urgent
                   enabled: !root.editorSaving
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
-                  onClicked: root.deleteNote()
+                  onClicked: root.requestDelete()
                 }
               }
+            }
+
+            Text {
+              visible: root.confirmDelete
+              text: "Click delete again to confirm — this removes the note."
+              color: Commons.Color.urgent
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              width: parent.width
             }
 
             Column {
@@ -863,6 +1012,7 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
               }
               TextField {
+                id: editorPathField
                 width: parent.width
                 text: root.editorPath
                 placeholderText: "e.g. Notes/My note.md"
@@ -874,20 +1024,132 @@ Panel {
             Column {
               width: parent.width
               spacing: Style.space(6)
+
               Text {
                 text: "Content"
                 color: Qt.darker(root.bar.foreground, 1.3)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.bodySmall
               }
+
+              Row {
+                id: formatTools
+                spacing: Style.space(2)
+
+                PanelActionButton {
+                  iconText: "☐"
+                  tooltipText: "Task (- [ ])"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.insertLinePrefix("- [ ] ")
+                }
+                PanelActionButton {
+                  iconText: "•"
+                  tooltipText: "Bullet list"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.insertLinePrefix("- ")
+                }
+                PanelActionButton {
+                  iconText: "1."
+                  tooltipText: "Numbered list"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.insertLinePrefix("1. ")
+                }
+                PanelActionButton {
+                  iconText: "#"
+                  tooltipText: "Heading"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.insertLinePrefix("## ")
+                }
+                PanelActionButton {
+                  iconText: "B"
+                  tooltipText: "Bold"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.wrapSelection("**")
+                }
+                PanelActionButton {
+                  iconText: "I"
+                  tooltipText: "Italic"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.wrapSelection("*")
+                }
+                PanelActionButton {
+                  id: previewButton
+                  iconText: root.editorPreview ? "✎" : "☰"
+                  tooltipText: root.editorPreview ? "Back to editing" : "Preview"
+                  hoverColor: Commons.Color.accent
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.togglePreview()
+                }
+              }
+
               TextArea {
                 id: editorTextArea
+                visible: !root.editorPreview
                 width: parent.width
                 height: Style.space(260)
                 text: root.editorContent
                 color: root.bar.foreground
-                onTextChanged: root.editorContent = text
+                placeholderText: "Write in Markdown. Use - [ ] for a task."
+                selectByMouse: true
                 wrapMode: Text.Wrap
+                onTextChanged: root.editorContent = text
+
+                Keys.priority: Keys.BeforeItem
+                Keys.onEscapePressed: root.closeEditor()
+                Keys.onPressed: function(event) {
+                  // Ctrl+S saves, and Enter continues a checklist.
+                  if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_S) {
+                    root.saveNote()
+                    event.accepted = true
+                    return
+                  }
+                  if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+
+                  var pos = cursorPosition
+                  var start = text.lastIndexOf("\n", pos - 1) + 1
+                  var lineEnd = text.indexOf("\n", pos)
+                  if (lineEnd === -1) lineEnd = text.length
+                  var m = text.slice(start, lineEnd).match(/^(\s*)[-*+] \[[ xX]\] ?(.*)$/)
+                  if (!m) return
+
+                  event.accepted = true
+                  if (m[2].trim() === "") {
+                    // Empty task: leave the list instead of adding another one.
+                    remove(start, lineEnd)
+                    cursorPosition = start
+                  } else {
+                    var add = "\n" + m[1] + "- [ ] "
+                    insert(lineEnd, add)
+                    cursorPosition = lineEnd + add.length
+                  }
+                }
+              }
+
+              // Formatting preview: same renderer the detail view uses, so
+              // checkboxes look exactly like they will after saving.
+              NoteContent {
+                visible: root.editorPreview
+                width: parent.width
+                blocks: root.editorBlocks
+                interactive: false
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+              }
+
+              Text {
+                text: "Ctrl+S saves · Esc cancels · ☐ inserts - [ ]"
+                color: Qt.darker(root.bar.foreground, 1.7)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                width: parent.width
               }
             }
 
@@ -976,12 +1238,12 @@ Panel {
                 }
                 PanelActionButton {
                   iconText: "󰆴"
-                  tooltipText: "Delete note"
+                  tooltipText: root.confirmDelete ? "Click again to delete" : "Delete note"
                   hoverColor: Commons.Color.urgent
                   enabled: !root.editorSaving
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
-                  onClicked: root.deleteNote()
+                  onClicked: root.requestDelete()
                 }
               }
             }
@@ -990,60 +1252,35 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              Repeater {
-                model: root.contentBlocks
-                delegate: Column {
-                  id: blockDelegate
-                  property int blockIndex: index
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  // Text paragraph block
-                  Text {
-                    visible: modelData.type === "text"
-                    text: modelData.type === "text" ? modelData.text : ""
-                    color: root.bar.foreground
-                    font.family: root.bar.fontFamily
-                    font.pixelSize: Style.font.body
-                    lineHeight: 1.25
-                    wrapMode: Text.WordWrap
-                    width: parent.width
-                  }
-
-                  // Task block with checkboxes
-                  Column {
-                    visible: modelData.type === "tasks"
-                    width: parent.width
-                    spacing: Style.space(4)
-
-                    Repeater {
-                      model: modelData.items
-                      delegate: Row {
-                        spacing: Style.space(8)
-                        width: parent.width
-
-                        CheckBox {
-                          checked: modelData.checked
-                          onCheckedChanged: {
-                            if (checked !== modelData.checked)
-                              root.toggleTask(blockDelegate.blockIndex, index)
-                          }
-                          width: Style.space(24)
-                          height: Style.space(24)
-                        }
-
-                        Text {
-                          text: modelData.text
-                          color: modelData.checked ? Qt.darker(root.bar.foreground, 1.8) : root.bar.foreground
-                          font.family: root.bar.fontFamily
-                          font.pixelSize: Style.font.body
-                          wrapMode: Text.WordWrap
-                          width: parent.width - Style.space(32)
-                        }
-                      }
-                    }
-                  }
+              NoteContent {
+                visible: root.selectedNote && !root.selectedNote.isImage
+                width: parent.width
+                blocks: root.contentBlocks
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                onTaskToggled: function(blockIndex, itemIndex) {
+                  root.toggleTask(blockIndex, itemIndex)
                 }
+              }
+
+              Text {
+                visible: root.selectedNote && root.selectedNote.isImage
+                width: parent.width
+                text: "This is an image note. Open it in the FUTO Notes app to view the image."
+                color: Qt.darker(root.bar.foreground, 1.5)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.body
+                wrapMode: Text.WordWrap
+              }
+
+              Text {
+                visible: root.confirmDelete
+                width: parent.width
+                text: "Click delete again to confirm — this removes the note."
+                color: Commons.Color.urgent
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
               }
             }
           }
