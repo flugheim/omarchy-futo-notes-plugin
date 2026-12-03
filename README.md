@@ -131,6 +131,14 @@ automatically after a short pause.
 - The session token (not the password) is cached in
   `~/.local/state/omarchy/settings/futo-notes-session.json` with mode `0600`,
   so toggling checkboxes does not sign in again on every save.
+- The sync server URL must use `https://`. Plain `http://` is refused except on
+  loopback (`localhost`, `127.0.0.1`, `::1`), because the sync password also
+  unlocks the vault.
+- Redirects are followed only within the same origin, and response bodies are
+  capped, so a server cannot redirect the session token elsewhere or exhaust
+  memory.
+- Note text is rendered as plain text, never as markup, so a synced note cannot
+  load remote images or otherwise act as rich content.
 - Decryption happens locally. The server only ever sees ciphertext.
 - As the FUTO Notes docs explain, the sync password is also the login password,
   so whoever runs the server can read requests to it. Self-host it somewhere you

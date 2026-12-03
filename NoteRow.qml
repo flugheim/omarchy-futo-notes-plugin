@@ -51,6 +51,7 @@ Rectangle {
       }
       Text {
         text: row.title
+        textFormat: Text.PlainText
         color: row.foreground
         font.family: row.fontFamily
         font.pixelSize: Style.font.body
@@ -62,6 +63,7 @@ Rectangle {
     Text {
       visible: row.path !== ""
       text: row.path
+      textFormat: Text.PlainText
       color: Qt.darker(row.foreground, 1.6)
       font.family: row.fontFamily
       font.pixelSize: Style.font.caption

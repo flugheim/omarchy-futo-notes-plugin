@@ -748,6 +748,7 @@ Panel {
                 text: root.configured
                   ? String(root.settings.serverUrl).replace(/^https?:\/\//, "")
                   : "Not configured"
+                textFormat: Text.PlainText
                 color: Qt.darker(root.bar.foreground, 1.5)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -869,6 +870,7 @@ Panel {
             Text {
               visible: root.errorMessage !== ""
               text: root.errorMessage
+              textFormat: Text.PlainText
               color: Commons.Color.urgent
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -877,6 +879,7 @@ Panel {
             Text {
               visible: root.statusMessage !== ""
               text: root.statusMessage
+              textFormat: Text.PlainText
               color: "#a6e3a1"
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -1156,6 +1159,7 @@ Panel {
             Text {
               visible: root.editorError !== ""
               text: root.editorError
+              textFormat: Text.PlainText
               color: Commons.Color.urgent
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -1206,6 +1210,7 @@ Panel {
                   width: parent.width
                   elide: Text.ElideRight
                   text: root.selectedNote ? root.selectedNote.title : ""
+                  textFormat: Text.PlainText
                   color: root.bar.foreground
                   font.family: root.bar.fontFamily
                   font.pixelSize: Style.font.title
@@ -1216,6 +1221,7 @@ Panel {
                   elide: Text.ElideRight
                   visible: root.selectedNote && root.selectedNote.path
                   text: root.selectedNote ? root.selectedNote.path : ""
+                  textFormat: Text.PlainText
                   color: Qt.darker(root.bar.foreground, 1.5)
                   font.family: root.bar.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1352,6 +1358,7 @@ Panel {
             Text {
               visible: root.errorMessage !== ""
               text: root.errorMessage
+              textFormat: Text.PlainText
               color: Commons.Color.urgent
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.bodySmall

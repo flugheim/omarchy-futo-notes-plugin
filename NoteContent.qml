@@ -33,6 +33,7 @@ Column {
       Text {
         visible: blockDelegate.modelData.type === "text"
         text: blockDelegate.modelData.type === "text" ? blockDelegate.modelData.text : ""
+        textFormat: Text.PlainText
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -70,6 +71,7 @@ Column {
 
             Text {
               text: taskRow.modelData.text
+              textFormat: Text.PlainText
               color: taskRow.modelData.checked
                 ? Qt.darker(root.foreground, 1.8)
                 : root.foreground

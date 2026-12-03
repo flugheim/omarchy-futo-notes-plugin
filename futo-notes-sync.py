@@ -25,8 +25,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -100,16 +102,33 @@ def load_session(server_url):
 
 def save_session(server_url, token, collection_id):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = SESSION_FILE + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({
-                "serverUrl": server_url,
-                "token": token,
-                "collectionId": collection_id,
-            }, f)
-        os.replace(tmp, SESSION_FILE)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        # mkstemp gives a random name, O_EXCL and mode 0600, so a pre-created
+        # symlink or a leftover file with looser permissions cannot redirect
+        # or expose the token.
+        fd, tmp = tempfile.mkstemp(
+            dir=STATE_DIR, prefix=".futo-notes-session-", suffix=".tmp"
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1  # the file object owns the descriptor now
+                json.dump({
+                    "serverUrl": server_url,
+                    "token": token,
+                    "collectionId": collection_id,
+                }, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, SESSION_FILE)
+            os.chmod(SESSION_FILE, 0o600)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     except Exception:
         # A missing cache only costs one extra login.
         pass
@@ -128,6 +147,50 @@ def clear_session():
 
 class HttpError(Exception):
     pass
+
+
+# A single response is capped well above the API's 32 MiB blob-batch limit, so
+# a malicious or broken server cannot exhaust memory in the shell process.
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def validate_server_url(server_url):
+    """Return the base URL without a trailing slash, or raise ValueError.
+
+    The sync password also unwraps the vault key, so HTTPS is required;
+    plain HTTP is only accepted for loopback self-hosting.
+    """
+    parsed = urllib.parse.urlsplit(server_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("The sync server URL must be an http:// or https:// URL.")
+    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+        raise ValueError(
+            "Use https:// for the sync server. The sync password unlocks your "
+            "vault, so it must not travel over plain HTTP."
+        )
+    return server_url.rstrip("/")
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within the same scheme, host and port.
+
+    urllib re-sends the Authorization header on redirects, so following a
+    cross-origin redirect would hand the bearer token to another host.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                "refusing cross-origin redirect to %s" % newurl, headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(SameOriginRedirectHandler)
 
 
 def request(method, url, token=None, body=None, raw=False, timeout=20,
@@ -153,8 +216,11 @@ def request(method, url, token=None, body=None, raw=False, timeout=20,
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = resp.read()
+        with _OPENER.open(req, timeout=timeout) as resp:
+            payload = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise HttpError(
+                    "Response larger than %d bytes." % MAX_RESPONSE_BYTES)
             if raw:
                 return payload
             if not payload:
@@ -163,7 +229,7 @@ def request(method, url, token=None, body=None, raw=False, timeout=20,
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")
+            detail = e.read(65536).decode("utf-8", "replace")
         except Exception:
             pass
         raise HttpError("HTTP %s: %s" % (e.code, detail or e.reason))
@@ -301,7 +367,7 @@ def connect(server_url, password):
 
     Returns (token, vault_key, collection_id) or raises HttpError/ValueError.
     """
-    base = server_url.rstrip("/")
+    base = validate_server_url(server_url)
 
     session = load_session(base)
     if session.get("token") and session.get("collectionId"):
@@ -485,11 +551,10 @@ def main():
         print(json.dumps({"ok": False, "error": "No server URL configured."}))
         return
 
-    if not server_url.lower().startswith(("http://", "https://")):
-        print(json.dumps({
-            "ok": False,
-            "error": "The sync server URL must start with http:// or https://.",
-        }))
+    try:
+        server_url = validate_server_url(server_url)
+    except ValueError as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
         return
 
     # The panel only asks whether a password is stored; never sync for that.
