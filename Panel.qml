@@ -612,10 +612,12 @@ Panel {
   }
 
   // Main sync run (read or write). The helper reads exactly one line, so stdin
-  // never has to be closed (Quickshell's Process cannot close it).
+  // never has to be closed (Quickshell's Process cannot close it). `timeout`
+  // guarantees the helper dies even if it hangs, since Quickshell's Process
+  // has no kill/terminate method.
   Process {
     id: syncProc
-    command: ["python3", root.scriptPath]
+    command: ["timeout", "-k", "5", "30", "python3", root.scriptPath]
     stdinEnabled: true
     onStarted: write(root.pendingPayload)
     stdout: StdioCollector {
@@ -635,14 +637,14 @@ Panel {
   }
 
   // A stuck helper (e.g. an absurd PBKDF2 count or a hanging server) must not
-  // leave the panel waiting forever.
+  // leave the panel waiting. The timer clears the busy state just before
+  // `timeout` kills the helper.
   Timer {
     id: syncDeadline
-    interval: 30000
+    interval: 28000
     repeat: false
     onTriggered: {
       if (syncProc.running) {
-        syncProc.kill()
         root.loading = false
         root.editorSaving = false
         if (root.errorMessage === "" && root.editorError === "")
@@ -654,7 +656,7 @@ Panel {
   // Connection test (does not save anything).
   Process {
     id: testProc
-    command: ["python3", root.scriptPath]
+    command: ["timeout", "-k", "5", "30", "python3", root.scriptPath]
     stdinEnabled: true
     onStarted: write(root.testPayload)
     stdout: StdioCollector {
@@ -680,11 +682,10 @@ Panel {
 
   Timer {
     id: testDeadline
-    interval: 30000
+    interval: 28000
     repeat: false
     onTriggered: {
       if (testProc.running) {
-        testProc.kill()
         root.loading = false
         if (root.errorMessage === "")
           root.errorMessage = "The connection test took too long and was stopped."

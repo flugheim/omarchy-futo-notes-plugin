@@ -503,7 +503,22 @@ def sync(server_url, password):
     # objects and multiply the memory for every note it emits.
     decoded = {}
     decoded_bytes = 0
+    emitted_bytes = 0
     notes = []
+
+    def add_note(note):
+        nonlocal emitted_bytes
+        # Account for what json.dumps will actually emit per reference. Sharing
+        # a decoded string keeps memory flat while building the list, but
+        # serialization still writes the text once per note, so bound the total
+        # here — before json.dumps allocates the full result.
+        emitted_bytes += len(json.dumps(note, ensure_ascii=False).encode("utf-8"))
+        if emitted_bytes > MAX_SYNC_OUTPUT_BYTES:
+            raise HttpError(
+                "Sync result exceeds the %d MiB UI handoff limit." %
+                (MAX_SYNC_OUTPUT_BYTES // (1024 * 1024)))
+        notes.append(note)
+
     for obj in live:
         key = obj["blob_key"]
         if key not in decoded:
@@ -534,7 +549,7 @@ def sync(server_url, password):
         if item is None:
             continue
         if "error" in item:
-            notes.append({
+            add_note({
                 "id": obj.get("id"),
                 "path": "",
                 "title": "[Could not decrypt]",
@@ -544,7 +559,7 @@ def sync(server_url, password):
             })
             continue
 
-        notes.append({
+        add_note({
             "id": obj.get("id"),
             "path": item["path"],
             "title": title_from_path(item["path"]),
