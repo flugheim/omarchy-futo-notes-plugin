@@ -22,6 +22,8 @@ Panel {
   readonly property string home: Quickshell.env("HOME")
   readonly property string settingsPath: home + "/.local/state/omarchy/settings/futo-notes.json"
   readonly property string sessionPath: home + "/.local/state/omarchy/settings/futo-notes-session.json"
+  // Set on logout; the helper refuses to persist a session while it exists.
+  readonly property string logoutMarkerPath: home + "/.local/state/omarchy/settings/futo-notes-logged-out"
   // Resolved next to this file, so the panel works no matter what the plugin
   // directory is called (id-based installs, local checkouts, …).
   readonly property string scriptPath:
@@ -97,6 +99,7 @@ Panel {
     // Try to load password from keyring if server URL is configured
     if (configured && formUrl && formUrl.length > 0) {
       Qt.callLater(function() {
+        keyringEpoch = root.syncEpoch
         keyringLookup.running = true
       })
     }
@@ -391,6 +394,14 @@ Panel {
   // handles exactly one request per run, so it has to wait for the next one.
   property var queuedPayload: null
 
+  // A generation counter bumped on logout. Every in-flight request captures
+  // the generation it started under; results that arrive after a later logout
+  // are discarded instead of repopulating decrypted notes or state.
+  property int syncEpoch: 0
+  property int activeEpoch: 0
+  property int activeTestEpoch: 0
+  property int keyringEpoch: 0
+
   function noteById(id) {
     if (root.selectedNote && root.selectedNote.id === id) return root.selectedNote
     if (root.editingNote && root.editingNote.id === id) return root.editingNote
@@ -421,6 +432,7 @@ Panel {
     queuedPayload = null
     pendingPayload = JSON.stringify(request) + "\n"
     loading = true
+    activeEpoch = root.syncEpoch
     syncProc.running = true
     syncDeadline.restart()
   }
@@ -451,6 +463,11 @@ Panel {
     syncDeadline.stop()
     loading = false
     editorSaving = false
+    if (activeEpoch !== root.syncEpoch) {
+      // A logout happened while this request was in flight; drop the result.
+      root.skipRefresh = false
+      return
+    }
     var res = ({})
     try { res = JSON.parse(String(raw || "").trim() || "{}") } catch (e) {
       errorMessage = "Unexpected response from the sync helper."
@@ -559,6 +576,7 @@ Panel {
     }) + "\n")
     stdout: StdioCollector { waitForEnd: true
       onStreamFinished: {
+        if (keyringEpoch !== root.syncEpoch) return
         var res = ({})
         try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
         root.passwordStored = res.ok === true
@@ -576,17 +594,31 @@ Panel {
     statusMessage = "Testing…"
     loading = true
     testPayload = JSON.stringify({ serverUrl: url, password: formPassword }) + "\n"
+    activeTestEpoch = root.syncEpoch
     testProc.running = true
     testDeadline.restart()
   }
 
   function logout() {
+    // Invalidate any in-flight or queued work: bump the generation so late
+    // replies are discarded, and drop anything still waiting to run.
+    syncEpoch += 1
+    queuedPayload = null
+    pendingPayload = ""
+    syncDeadline.stop()
+    testDeadline.stop()
+    loading = false
+    editorSaving = false
+    savingPassword = false
+
     settings = ({})
     notes = []
     editorOpen = false
     editingNote = null
     editorPath = ""
     editorContent = ""
+    editorPreview = false
+    confirmDelete = false
     formUrl = ""
     formPassword = ""
     passwordStored = false
@@ -596,6 +628,7 @@ Panel {
     showSettings = true
     deleteProc.running = true
     sessionDelete.running = true
+    logoutMarker.running = true
   }
 
   // ---------------------------------------------------------------- processes
@@ -664,6 +697,7 @@ Panel {
       onStreamFinished: {
         testDeadline.stop()
         root.loading = false
+        if (activeTestEpoch !== root.syncEpoch) return
         var res = ({})
         try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
         
@@ -703,6 +737,12 @@ Panel {
   Process {
     id: sessionDelete
     command: ["rm", "-f", root.sessionPath]
+  }
+
+  // Mark the session logged out so an in-flight helper cannot recreate it.
+  Process {
+    id: logoutMarker
+    command: ["touch", root.logoutMarkerPath]
   }
 
   ShellIpc {

@@ -87,6 +87,7 @@ def keyring_lookup(server_url):
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state",
                          "omarchy", "settings")
 SESSION_FILE = os.path.join(STATE_DIR, "futo-notes-session.json")
+LOGOUT_MARKER = os.path.join(STATE_DIR, "futo-notes-logged-out")
 
 
 def load_session(server_url):
@@ -102,6 +103,10 @@ def load_session(server_url):
 
 def save_session(server_url, token, collection_id):
     try:
+        # Never persist a session after logout: the panel leaves a marker that
+        # suppresses re-caching until the next explicit login clears it.
+        if os.path.exists(LOGOUT_MARKER):
+            return
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
         # mkstemp gives a random name, O_EXCL and mode 0600, so a pre-created
         # symlink or a leftover file with looser permissions cannot redirect
@@ -448,6 +453,11 @@ def connect(server_url, password):
     if not collection_id:
         raise ValueError("Server returned no collection.")
 
+    # An explicit login re-arms session caching after a logout.
+    try:
+        os.unlink(LOGOUT_MARKER)
+    except OSError:
+        pass
     save_session(base, token, collection_id)
     return open_vault(base, token, collection_id, password)
 
