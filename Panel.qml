@@ -21,9 +21,6 @@ Panel {
   // ---------------------------------------------------------------- paths
   readonly property string home: Quickshell.env("HOME")
   readonly property string settingsPath: home + "/.local/state/omarchy/settings/futo-notes.json"
-  readonly property string sessionPath: home + "/.local/state/omarchy/settings/futo-notes-session.json"
-  // Set on logout; the helper refuses to persist a session while it exists.
-  readonly property string logoutMarkerPath: home + "/.local/state/omarchy/settings/futo-notes-logged-out"
   // Resolved next to this file, so the panel works no matter what the plugin
   // directory is called (id-based installs, local checkouts, …).
   readonly property string scriptPath:
@@ -593,7 +590,7 @@ Panel {
     errorMessage = ""
     statusMessage = "Testing…"
     loading = true
-    testPayload = JSON.stringify({ serverUrl: url, password: formPassword }) + "\n"
+    testPayload = JSON.stringify({ serverUrl: url, password: formPassword, action: "test" }) + "\n"
     activeTestEpoch = root.syncEpoch
     testProc.running = true
     testDeadline.restart()
@@ -627,8 +624,7 @@ Panel {
     persistSettings()
     showSettings = true
     deleteProc.running = true
-    sessionDelete.running = true
-    logoutMarker.running = true
+    logoutProc.running = true
   }
 
   // ---------------------------------------------------------------- processes
@@ -733,16 +729,13 @@ Panel {
     command: ["secret-tool", "clear", "service", "futo-notes"]
   }
 
-  // Forget the cached session token as well.
+  // Bump the persisted generation and drop the cached session token, so an
+  // in-flight login cannot write a token after logout.
   Process {
-    id: sessionDelete
-    command: ["rm", "-f", root.sessionPath]
-  }
-
-  // Mark the session logged out so an in-flight helper cannot recreate it.
-  Process {
-    id: logoutMarker
-    command: ["touch", root.logoutMarkerPath]
+    id: logoutProc
+    command: ["python3", root.scriptPath]
+    stdinEnabled: true
+    onStarted: write('{"action": "logout"}\n')
   }
 
   ShellIpc {

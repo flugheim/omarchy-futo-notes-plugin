@@ -4,10 +4,12 @@ Futo Notes sync + decrypt + write helper for the Omarchy plugin.
 
 Reads a JSON request from stdin (one line only):
     {"serverUrl": "https://notes.example.com", "password": "..."}              # sync (read)
+    {"serverUrl": "...", "password": "...", "action": "test"}                  # read-only probe (no session persisted)
     {"serverUrl": "...", "password": "...", "action": "create", "path": "...", "content": "..."}
     {"serverUrl": "...", "password": "...", "action": "update", "id": "...", "version": "3", "path": "...", "content": "..."}
     {"serverUrl": "...", "password": "...", "action": "delete", "id": "...", "version": "4"}
     {"serverUrl": "...", "action": "keyring-check"}                            # is a password stored?
+    {"action": "logout"}                                                       # bump generation + drop session
 
 Writes a JSON response to stdout:
     {"ok": true, "notes": [...]}
@@ -87,7 +89,49 @@ def keyring_lookup(server_url):
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state",
                          "omarchy", "settings")
 SESSION_FILE = os.path.join(STATE_DIR, "futo-notes-session.json")
-LOGOUT_MARKER = os.path.join(STATE_DIR, "futo-notes-logged-out")
+# A persisted generation counter. Logout bumps it; the helper only persists a
+# session if the generation it saw at startup is still current, so an in-flight
+# login cannot write a token after logout.
+SESSION_EPOCH_FILE = os.path.join(STATE_DIR, "futo-notes-epoch")
+
+# Captured once per helper run, before any session write could happen.
+_START_EPOCH = 0
+
+
+def read_epoch():
+    try:
+        with open(SESSION_EPOCH_FILE, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
+
+
+def bump_epoch():
+    """Atomically increment the persisted generation and return the new value."""
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        new = read_epoch() + 1
+        fd, tmp = tempfile.mkstemp(
+            dir=STATE_DIR, prefix=".futo-notes-epoch-", suffix=".tmp"
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                f.write(str(new))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, SESSION_EPOCH_FILE)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return new
+    except Exception:
+        return 0
 
 
 def load_session(server_url):
@@ -103,9 +147,9 @@ def load_session(server_url):
 
 def save_session(server_url, token, collection_id):
     try:
-        # Never persist a session after logout: the panel leaves a marker that
-        # suppresses re-caching until the next explicit login clears it.
-        if os.path.exists(LOGOUT_MARKER):
+        # A logout during this run bumped the generation; do not persist a
+        # token that a later logout has already invalidated.
+        if read_epoch() != _START_EPOCH:
             return
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
         # mkstemp gives a random name, O_EXCL and mode 0600, so a pre-created
@@ -415,10 +459,11 @@ def fetch_blobs(base, token, keys):
 # Session: login + unwrap vault key + pick vault
 # --------------------------------------------------------------------------
 
-def connect(server_url, password):
+def connect(server_url, password, persist=True):
     """Log in, open the vault, unwrap the vault key.
 
     Returns (token, vault_key, collection_id) or raises HttpError/ValueError.
+    With persist=False the session token is never written, for read-only probes.
     """
     base = validate_server_url(server_url)
 
@@ -453,12 +498,8 @@ def connect(server_url, password):
     if not collection_id:
         raise ValueError("Server returned no collection.")
 
-    # An explicit login re-arms session caching after a logout.
-    try:
-        os.unlink(LOGOUT_MARKER)
-    except OSError:
-        pass
-    save_session(base, token, collection_id)
+    if persist:
+        save_session(base, token, collection_id)
     return open_vault(base, token, collection_id, password)
 
 
@@ -484,8 +525,8 @@ def open_vault(base, token, collection_id, password):
 # Read: full sync
 # --------------------------------------------------------------------------
 
-def sync(server_url, password):
-    token, vault_key, collection_id = connect(server_url, password)
+def sync(server_url, password, persist=True):
+    token, vault_key, collection_id = connect(server_url, password, persist=persist)
     base = server_url.rstrip("/")
 
     # 5. Pull every object.
@@ -632,6 +673,9 @@ def write_note(server_url, password, action, object_id=None, version=None,
 # --------------------------------------------------------------------------
 
 def main():
+    global _START_EPOCH
+    _START_EPOCH = read_epoch()
+
     # Read a single line: QML's Process has no way to close stdin, so we must
     # not wait for EOF. The caller writes one JSON object followed by "\n".
     try:
@@ -645,6 +689,14 @@ def main():
     password = payload.get("password") or ""
     save_password = payload.get("savePassword") is True
     action = payload.get("action") or "sync"
+
+    # Logout needs no server or password: it bumps the persisted generation and
+    # removes the session, so a racing login cannot write a token afterwards.
+    if action == "logout":
+        bump_epoch()
+        clear_session()
+        print(json.dumps({"ok": True}))
+        return
 
     if not server_url:
         print(json.dumps({"ok": False, "error": "No server URL configured."}))
@@ -684,6 +736,9 @@ def main():
     try:
         if action == "sync":
             result = sync(server_url, password)
+        elif action == "test":
+            # A read-only probe: never persists a session token.
+            result = sync(server_url, password, persist=False)
         elif action in ("create", "update", "delete"):
             result = write_note(
                 server_url, password, action,
