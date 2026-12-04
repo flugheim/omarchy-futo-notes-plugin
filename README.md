@@ -141,8 +141,9 @@ automatically after a short pause.
   stops a sync helper that runs longer than 30 seconds.
 - Logging out invalidates any in-flight or queued work and bumps a persisted
   generation under an interprocess lock, so late replies are discarded and an
-  in-flight login cannot publish a session token afterwards. The connection
-  test never persists a session.
+  in-flight login cannot publish a session token afterwards. A session file
+  that survives a failed deletion is still rejected, because its stored
+  generation no longer matches. The connection test never persists a session.
 - Note text is rendered as plain text, never as markup, so a synced note cannot
   load remote images or otherwise act as rich content.
 - Decryption happens locally. The server only ever sees ciphertext.

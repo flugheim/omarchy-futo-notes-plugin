@@ -180,8 +180,17 @@ def load_session(server_url):
     try:
         with open(SESSION_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if data.get("serverUrl") == server_url and data.get("token"):
+        # A session is only usable if it was written for the current
+        # generation. If logout bumped the generation but failed to delete the
+        # file, the retained token must still be treated as ineligible.
+        if (data.get("serverUrl") == server_url and data.get("token")
+                and data.get("generation") == read_epoch()):
             return data
+        # Stale or malformed: drop it (best effort) so it is not reused.
+        try:
+            clear_session()
+        except OSError:
+            pass
     except Exception:
         pass
     return {}
@@ -214,6 +223,7 @@ def save_session(server_url, token, collection_id):
                     "serverUrl": server_url,
                     "token": token,
                     "collectionId": collection_id,
+                    "generation": _START_EPOCH,
                 }, f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -234,9 +244,12 @@ def save_session(server_url, token, collection_id):
 
 
 def clear_session():
+    # FileNotFoundError means the token is already gone, which is success.
+    # Other errors (permissions, read-only media, …) must propagate so the
+    # caller can report a failed logout.
     try:
         os.unlink(SESSION_FILE)
-    except Exception:
+    except FileNotFoundError:
         pass
 
 
@@ -527,7 +540,10 @@ def connect(server_url, password, persist=True):
             # silently clear the cache.
             if not str(e).startswith("HTTP 401"):
                 raise
-            clear_session()
+            try:
+                clear_session()
+            except OSError:
+                pass
 
     # 1. Learn auth mode (also validates the URL).
     root = request("GET", base + "/")
