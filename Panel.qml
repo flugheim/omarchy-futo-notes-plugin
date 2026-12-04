@@ -409,6 +409,7 @@ Panel {
   }
 
   function runSync(payload) {
+    if (logoutPending) return
     // Every request needs the server URL; write actions don't repeat it.
     var request = Object.assign({}, payload)
     if (!request.serverUrl && root.settings.serverUrl)
@@ -449,6 +450,7 @@ Panel {
   }
 
   function refresh() {
+    if (logoutPending) return
     if (!configured) { showSettings = true; return }
     if (loading) return
     statusMessage = ""
@@ -541,6 +543,7 @@ Panel {
 
   // ---------------------------------------------------------------- settings actions
   function connectAndSync() {
+    if (logoutPending) return
     var url = String(formUrl || "").trim().replace(/\/+$/, "")
     if (!url) { errorMessage = "Enter the sync server URL."; return }
     if (!formPassword && !passwordStored) { errorMessage = "Enter the sync password."; return }
@@ -583,6 +586,7 @@ Panel {
   }
 
   function testConnection() {
+    if (logoutPending) return
     var url = String(formUrl || "").trim().replace(/\/+$/, "")
     if (!url) { errorMessage = "Enter the sync server URL."; return }
     if (!formPassword && !passwordStored) { errorMessage = "Enter the sync password."; return }
@@ -605,6 +609,7 @@ Panel {
   function logout() {
     if (logoutPending) return
     logoutPending = true
+    queuedPayload = null
     errorMessage = ""
     statusMessage = "Logging out…"
     logoutProc.running = true
@@ -994,7 +999,7 @@ Panel {
                 anchors.verticalCenter: parent.verticalCenter
                 iconText: "󰓦"
                 text: root.loading ? "Working…" : "Connect & sync"
-                enabled: !root.loading && !root.savingPassword
+                enabled: !root.loading && !root.savingPassword && !root.logoutPending
                 foreground: root.bar.background
                 background: Commons.Color.accent
                 fontFamily: root.bar.fontFamily
@@ -1010,7 +1015,7 @@ Panel {
                 PanelActionButton {
                   iconText: "󰖟"
                   tooltipText: "Test connection"
-                  enabled: !root.loading
+                  enabled: !root.loading && !root.logoutPending
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
                   onClicked: root.testConnection()
@@ -1019,7 +1024,7 @@ Panel {
                   visible: root.configured
                   iconText: "󰍃"
                   tooltipText: "Log out"
-                  enabled: !root.loading
+                  enabled: !root.loading && !root.logoutPending
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
                   onClicked: root.logout()

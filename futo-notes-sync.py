@@ -59,6 +59,7 @@ def keyring_store(server_url, password):
             ["secret-tool", "store", "--label", "Futo Notes sync password",
              "service", KEYRING_SERVICE, "account", server_url],
             input=password, text=True, check=True,
+            timeout=10,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         return True
@@ -88,6 +89,7 @@ def keyring_clear():
     try:
         r = subprocess.run(
             ["secret-tool", "clear", "service", KEYRING_SERVICE],
+            timeout=10,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         return r.returncode in (0, 1)
@@ -173,10 +175,11 @@ def bump_epoch():
 
 
 def do_logout():
-    """Bump the generation and drop the session, atomically under the lock.
+    """Clear keyring and session state as one generation-locked operation.
 
-    Returns (ok, error). A failed generation write is reported instead of
-    being swallowed, because it would let a stale token survive.
+    Returns (ok, error). Credential stores use this same lock and check the
+    generation they observed at startup, so an in-flight Connect cannot write
+    a password after a successful logout.
     """
     try:
         fd = _session_lock()
@@ -185,9 +188,11 @@ def do_logout():
     try:
         bump_epoch()
         clear_session()
+        if not keyring_clear():
+            return False, "Could not clear the stored password."
         return True, ""
     except Exception as e:
-        return False, "Could not write logout: %s" % e
+        return False, "Could not complete logout: %s" % e
     finally:
         _session_unlock(fd)
 
@@ -253,6 +258,22 @@ def save_session(server_url, token, collection_id):
     except Exception:
         # A missing cache only costs one extra login.
         pass
+    finally:
+        _session_unlock(fd)
+
+
+def save_keyring_password(server_url, password):
+    """Persist credentials only if this helper still belongs to this epoch."""
+    try:
+        fd = _session_lock()
+    except Exception as e:
+        return False, "Could not lock credential state: %s" % e
+    try:
+        if read_epoch() != _START_EPOCH:
+            return False, "Connect was cancelled because logout is in progress."
+        if not keyring_store(server_url, password):
+            return False, "Could not save the password to the keyring (secret-tool)."
+        return True, ""
     finally:
         _session_unlock(fd)
 
@@ -794,9 +815,8 @@ def main():
     # same lock login uses, bumps the persisted generation and removes the
     # session. A failure in either is reported so the panel can surface it.
     if action == "logout":
-        keyring_ok = keyring_clear()
         ok, err = do_logout()
-        if keyring_ok and ok:
+        if ok:
             print(json.dumps({"ok": True}))
         else:
             print(json.dumps({
@@ -822,10 +842,11 @@ def main():
 
     # Store a freshly entered password in the keyring.
     if save_password and password:
-        if not keyring_store(server_url, password):
+        ok, err = save_keyring_password(server_url, password)
+        if not ok:
             print(json.dumps({
                 "ok": False,
-                "error": "Could not save the password to the keyring (secret-tool)."
+                "error": err,
             }))
             return
 
