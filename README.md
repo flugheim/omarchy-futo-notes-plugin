@@ -137,6 +137,8 @@ automatically after a short pause.
 - Redirects are followed only within the same origin, and response bodies are
   capped, so a server cannot redirect the session token elsewhere or exhaust
   memory.
+- The vault-key KDF iteration count from the server is capped, and the panel
+  stops a sync helper that runs longer than 30 seconds.
 - Note text is rendered as plain text, never as markup, so a synced note cannot
   load remote images or otherwise act as rich content.
 - Decryption happens locally. The server only ever sees ciphertext.

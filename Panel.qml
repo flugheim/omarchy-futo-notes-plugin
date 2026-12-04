@@ -422,6 +422,7 @@ Panel {
     pendingPayload = JSON.stringify(request) + "\n"
     loading = true
     syncProc.running = true
+    syncDeadline.restart()
   }
 
   function runQueuedPayload() {
@@ -447,6 +448,7 @@ Panel {
   }
 
   function handleSyncResult(raw) {
+    syncDeadline.stop()
     loading = false
     editorSaving = false
     var res = ({})
@@ -575,6 +577,7 @@ Panel {
     loading = true
     testPayload = JSON.stringify({ serverUrl: url, password: formPassword }) + "\n"
     testProc.running = true
+    testDeadline.restart()
   }
 
   function logout() {
@@ -621,11 +624,29 @@ Panel {
     }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(code) {
+      syncDeadline.stop()
       if (code !== 0) {
         root.loading = false
         root.editorSaving = false
         if (root.errorMessage === "" && root.editorError === "")
           root.errorMessage = "The sync helper exited with code " + code + "."
+      }
+    }
+  }
+
+  // A stuck helper (e.g. an absurd PBKDF2 count or a hanging server) must not
+  // leave the panel waiting forever.
+  Timer {
+    id: syncDeadline
+    interval: 30000
+    repeat: false
+    onTriggered: {
+      if (syncProc.running) {
+        syncProc.kill()
+        root.loading = false
+        root.editorSaving = false
+        if (root.errorMessage === "" && root.editorError === "")
+          root.errorMessage = "The sync helper took too long and was stopped."
       }
     }
   }
@@ -639,6 +660,7 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        testDeadline.stop()
         root.loading = false
         var res = ({})
         try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
@@ -650,7 +672,24 @@ Panel {
       }
     }
     stderr: StdioCollector { waitForEnd: true }
-    onExited: function(code) { root.loading = false }
+    onExited: function(code) {
+      testDeadline.stop()
+      root.loading = false
+    }
+  }
+
+  Timer {
+    id: testDeadline
+    interval: 30000
+    repeat: false
+    onTriggered: {
+      if (testProc.running) {
+        testProc.kill()
+        root.loading = false
+        if (root.errorMessage === "")
+          root.errorMessage = "The connection test took too long and was stopped."
+      }
+    }
   }
 
   // Remove the stored password on logout.

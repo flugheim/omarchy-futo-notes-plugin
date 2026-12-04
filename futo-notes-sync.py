@@ -156,7 +156,11 @@ MAX_REDIRECTS = 5
 MAX_SYNC_OBJECTS = 5000
 MAX_SYNC_BLOB_BYTES = 64 * 1024 * 1024
 MAX_SYNC_BATCH_BYTES = 64 * 1024 * 1024
+MAX_SYNC_DECODED_BYTES = 64 * 1024 * 1024
 MAX_SYNC_OUTPUT_BYTES = 64 * 1024 * 1024
+# The Futo Notes apps use 100000; anything far above that is a denial-of-service
+# attempt by a server, so refuse it before PBKDF2 runs.
+MAX_KDF_ITERATIONS = 1_000_000
 
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
@@ -281,6 +285,9 @@ def unwrap_vault_key(key_material, password):
     salt = bytes.fromhex(key_material["key_salt"])
     kdf = key_material.get("key_kdf") or {}
     iterations = int(kdf.get("iterations", 100000))
+    if iterations < 1 or iterations > MAX_KDF_ITERATIONS:
+        raise ValueError(
+            "Server reported an unreasonable KDF iteration count (%d)." % iterations)
     wrapped = bytes.fromhex(key_material["encrypted_vault_key"])
 
     password_key = derive_password_key(password, salt, iterations)
@@ -490,36 +497,59 @@ def sync(server_url, password):
     # ones until a round stops making progress.
     blobs = fetch_blobs(base, token, keys)
 
-    # 7. Decrypt each blob into a note.
+    # 7. Decrypt each unique blob once and build the note list. Several object
+    # rows can point at the same blob, so decode it a single time and share the
+    # result — otherwise a server could reference one large blob from many
+    # objects and multiply the memory for every note it emits.
+    decoded = {}
+    decoded_bytes = 0
     notes = []
     for obj in live:
-        blob = blobs.get(obj["blob_key"])
-        if not blob:
+        key = obj["blob_key"]
+        if key not in decoded:
+            blob = blobs.get(key)
+            if not blob:
+                decoded[key] = None
+            else:
+                try:
+                    plaintext = decrypt_blob(vault_key, blob)
+                    path, content = parse_frame(plaintext)
+                except Exception as e:
+                    decoded[key] = {"error": str(e)}
+                else:
+                    decoded_bytes += len(content) + len(path.encode("utf-8"))
+                    if decoded_bytes > MAX_SYNC_DECODED_BYTES:
+                        raise HttpError(
+                            "Sync exceeds the %d MiB decoded-content limit." %
+                            (MAX_SYNC_DECODED_BYTES // (1024 * 1024)))
+                    ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+                    is_image = ext in IMAGE_EXTS
+                    decoded[key] = {
+                        "path": path,
+                        "content": "" if is_image else content.decode("utf-8", "replace"),
+                        "isImage": is_image,
+                    }
+
+        item = decoded.get(key)
+        if item is None:
             continue
-        try:
-            plaintext = decrypt_blob(vault_key, blob)
-            path, content = parse_frame(plaintext)
-        except Exception as e:
+        if "error" in item:
             notes.append({
                 "id": obj.get("id"),
                 "path": "",
                 "title": "[Could not decrypt]",
-                "content": str(e),
+                "content": item["error"],
                 "isImage": False,
                 "updatedAt": obj.get("updated_at"),
             })
             continue
 
-        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        is_image = ext in IMAGE_EXTS
-        body = "" if is_image else content.decode("utf-8", "replace")
-
         notes.append({
             "id": obj.get("id"),
-            "path": path,
-            "title": title_from_path(path),
-            "content": body,
-            "isImage": is_image,
+            "path": item["path"],
+            "title": title_from_path(item["path"]),
+            "content": item["content"],
+            "isImage": item["isImage"],
             "version": obj.get("version"),
             "updatedAt": obj.get("updated_at"),
         })
