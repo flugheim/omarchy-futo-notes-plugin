@@ -152,6 +152,11 @@ class HttpError(Exception):
 # A single response is capped well above the API's 32 MiB blob-batch limit, so
 # a malicious or broken server cannot exhaust memory in the shell process.
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_REDIRECTS = 5
+MAX_SYNC_OBJECTS = 5000
+MAX_SYNC_BLOB_BYTES = 64 * 1024 * 1024
+MAX_SYNC_BATCH_BYTES = 64 * 1024 * 1024
+MAX_SYNC_OUTPUT_BYTES = 64 * 1024 * 1024
 
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
@@ -173,24 +178,14 @@ def validate_server_url(server_url):
     return server_url.rstrip("/")
 
 
-class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only within the same scheme, host and port.
-
-    urllib re-sends the Authorization header on redirects, so following a
-    cross-origin redirect would hand the bearer token to another host.
-    """
-
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    # Redirects are handled explicitly in request() so every hop's body is
+    # drained with a strict byte limit before another request is made.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old = urllib.parse.urlsplit(req.full_url)
-        new = urllib.parse.urlsplit(newurl)
-        if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
-            raise urllib.error.HTTPError(
-                req.full_url, code,
-                "refusing cross-origin redirect to %s" % newurl, headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
 
 
-_OPENER = urllib.request.build_opener(SameOriginRedirectHandler)
+_OPENER = urllib.request.build_opener(NoRedirectHandler)
 
 
 def request(method, url, token=None, body=None, raw=False, timeout=20,
@@ -214,27 +209,62 @@ def request(method, url, token=None, body=None, raw=False, timeout=20,
     if token:
         headers["Authorization"] = "Bearer " + token
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _OPENER.open(req, timeout=timeout) as resp:
-            payload = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(payload) > MAX_RESPONSE_BYTES:
-                raise HttpError(
-                    "Response larger than %d bytes." % MAX_RESPONSE_BYTES)
+    current_url = url
+    current_method, current_data = method, data
+    original = urllib.parse.urlsplit(url)
+    response_bytes = 0
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        req = urllib.request.Request(current_url, data=current_data,
+                                     headers=headers, method=current_method)
+        try:
+            resp = _OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            resp = e
+        except urllib.error.URLError as e:
+            raise HttpError("connection failed: %s" % (e.reason,))
+
+        with resp:
+            status = resp.getcode()
+            if status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                # Read at most the remaining response budget and reject an
+                # oversized body before following another hop.
+                remaining = MAX_RESPONSE_BYTES - response_bytes
+                payload = resp.read(remaining + 1)
+                response_bytes += len(payload)
+                if len(payload) > remaining:
+                    raise HttpError("Redirect responses exceed the %d byte limit." %
+                                    MAX_RESPONSE_BYTES)
+                if not location:
+                    raise HttpError("HTTP %s: redirect has no Location." % status)
+                if redirect_count >= MAX_REDIRECTS:
+                    raise HttpError("Too many redirects.")
+                next_url = urllib.parse.urljoin(current_url, location)
+                target = urllib.parse.urlsplit(next_url)
+                if (original.scheme, original.hostname, original.port) != (
+                        target.scheme, target.hostname, target.port):
+                    raise HttpError("Refusing cross-origin redirect.")
+                if target.scheme != original.scheme:
+                    raise HttpError("Refusing redirect that changes URL scheme.")
+                if status == 303 or (status in (301, 302) and current_method == "POST"):
+                    current_method, current_data = "GET", None
+                current_url = next_url
+                continue
+            remaining = MAX_RESPONSE_BYTES - response_bytes
+            payload = resp.read(remaining + 1)
+            response_bytes += len(payload)
+            if len(payload) > remaining:
+                raise HttpError("Response exceeds the %d byte limit." %
+                                MAX_RESPONSE_BYTES)
+            if status >= 400:
+                detail = payload[:65536].decode("utf-8", "replace")
+                raise HttpError("HTTP %s: %s" % (status, detail or resp.reason))
             if raw:
                 return payload
             if not payload:
                 return {}
             return json.loads(payload.decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detail = ""
-        try:
-            detail = e.read(65536).decode("utf-8", "replace")
-        except Exception:
-            pass
-        raise HttpError("HTTP %s: %s" % (e.code, detail or e.reason))
-    except urllib.error.URLError as e:
-        raise HttpError("connection failed: %s" % (e.reason,))
+    raise HttpError("Too many redirects.")
 
 
 # --------------------------------------------------------------------------
@@ -336,6 +366,8 @@ def parse_blob_batch(data, keys):
 
 def fetch_blobs(base, token, keys):
     blobs = {}
+    total_bytes = 0
+    batch_bytes = 0
     pending = list(keys)
     while pending:
         progress = False
@@ -344,7 +376,16 @@ def fetch_blobs(base, token, keys):
             chunk = pending[i:i + 200]
             raw = request("POST", base + "/api/blobs/batch", token=token,
                           body={"keys": chunk}, raw=True)
+            batch_bytes += len(raw)
+            if batch_bytes > MAX_SYNC_BATCH_BYTES:
+                raise HttpError("Blob downloads exceed the %d MiB cumulative response limit." %
+                                (MAX_SYNC_BATCH_BYTES // (1024 * 1024)))
             found = parse_blob_batch(raw, chunk)
+            total_bytes += sum(len(blob) for key, blob in found.items()
+                               if key not in blobs)
+            if total_bytes > MAX_SYNC_BLOB_BYTES:
+                raise HttpError("Sync exceeds the %d MiB total blob limit." %
+                                (MAX_SYNC_BLOB_BYTES // (1024 * 1024)))
             blobs.update(found)
             for key in chunk:
                 if key in found:
@@ -438,6 +479,9 @@ def sync(server_url, password):
     )
     objects = objects_resp.get("objects") or []
 
+    if len(objects) > MAX_SYNC_OBJECTS:
+        raise HttpError("Sync contains more than %d objects; refusing to load it." %
+                        MAX_SYNC_OBJECTS)
     live = [o for o in objects if not o.get("deleted") and o.get("blob_key")]
     keys = [o["blob_key"] for o in live]
 
@@ -602,7 +646,14 @@ def main():
     except Exception as e:
         result = {"ok": False, "error": "unexpected error: %s" % e}
 
-    print(json.dumps(result, ensure_ascii=False))
+    output = json.dumps(result, ensure_ascii=False)
+    if len(output.encode("utf-8")) > MAX_SYNC_OUTPUT_BYTES:
+        output = json.dumps({
+            "ok": False,
+            "error": "Sync result exceeds the %d MiB UI handoff limit." %
+                     (MAX_SYNC_OUTPUT_BYTES // (1024 * 1024)),
+        })
+    print(output)
 
 
 if __name__ == "__main__":
