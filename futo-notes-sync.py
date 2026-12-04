@@ -79,6 +79,22 @@ def keyring_lookup(server_url):
     return ""
 
 
+def keyring_clear():
+    """Remove every stored password for this service.
+
+    secret-tool returns 0 when it clears an item and 1 when there is nothing
+    to clear; both mean the password is gone, so both count as success.
+    """
+    try:
+        r = subprocess.run(
+            ["secret-tool", "clear", "service", KEYRING_SERVICE],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return r.returncode in (0, 1)
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------------
 # Session cache
 #
@@ -249,6 +265,26 @@ def clear_session():
         os.unlink(SESSION_FILE)
     except FileNotFoundError:
         pass
+
+
+def evict_session(server_url, token):
+    """Remove the session only if it still holds the rejected token.
+
+    Runs under the session lock so a concurrent login that has already
+    published a fresh session is never deleted.
+    """
+    try:
+        fd = _session_lock()
+    except Exception:
+        return
+    try:
+        current = load_session(server_url)
+        if current.get("token") == token:
+            clear_session()
+    except OSError:
+        pass
+    finally:
+        _session_unlock(fd)
 
 
 # --------------------------------------------------------------------------
@@ -535,13 +571,13 @@ def connect(server_url, password, persist=True):
                               password)
         except HttpError as e:
             # Only an expired token warrants a fresh login; a 5xx should not
-            # silently clear the cache.
+            # silently clear the cache. Evict only when this helper may persist
+            # (the read-only test probe must not mutate the cache), and only
+            # when the file still holds the exact rejected token.
             if not str(e).startswith("HTTP 401"):
                 raise
-            try:
-                clear_session()
-            except OSError:
-                pass
+            if persist:
+                evict_session(base, session["token"])
 
     # 1. Learn auth mode (also validates the URL).
     root = request("GET", base + "/")
@@ -754,15 +790,19 @@ def main():
     save_password = payload.get("savePassword") is True
     action = payload.get("action") or "sync"
 
-    # Logout needs no server or password: it bumps the persisted generation and
-    # removes the session under the same lock login uses, so a racing login
-    # cannot publish a token afterwards.
+    # Logout needs no server or password: it clears the keyring and, under the
+    # same lock login uses, bumps the persisted generation and removes the
+    # session. A failure in either is reported so the panel can surface it.
     if action == "logout":
+        keyring_ok = keyring_clear()
         ok, err = do_logout()
-        if ok:
+        if keyring_ok and ok:
             print(json.dumps({"ok": True}))
         else:
-            print(json.dumps({"ok": False, "error": err}))
+            print(json.dumps({
+                "ok": False,
+                "error": err or "Could not clear the stored password.",
+            }))
         return
 
     if not server_url:

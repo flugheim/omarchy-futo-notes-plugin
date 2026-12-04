@@ -596,9 +596,29 @@ Panel {
     testDeadline.restart()
   }
 
+  // Logout is asynchronous: it waits for the helper to confirm that both the
+  // stored password and the session token are gone before clearing the
+  // signed-in state. If the helper fails, the panel stays signed in and shows
+  // the error instead of pretending the logout succeeded.
+  property bool logoutPending: false
+
   function logout() {
-    // Invalidate any in-flight or queued work: bump the generation so late
-    // replies are discarded, and drop anything still waiting to run.
+    if (logoutPending) return
+    logoutPending = true
+    errorMessage = ""
+    statusMessage = "Logging out…"
+    logoutProc.running = true
+  }
+
+  function finishLogout(ok) {
+    if (!logoutPending) return
+    logoutPending = false
+    statusMessage = ""
+    if (!ok) {
+      errorMessage = "Logout failed — the stored password or session could not be cleared."
+      return
+    }
+    // Invalidate any in-flight or queued work now that the session is gone.
     syncEpoch += 1
     queuedPayload = null
     pendingPayload = ""
@@ -620,11 +640,8 @@ Panel {
     formPassword = ""
     passwordStored = false
     errorMessage = ""
-    statusMessage = ""
     persistSettings()
     showSettings = true
-    deleteProc.running = true
-    logoutProc.running = true
   }
 
   // ---------------------------------------------------------------- processes
@@ -723,19 +740,27 @@ Panel {
     }
   }
 
-  // Remove the stored password on logout.
-  Process {
-    id: deleteProc
-    command: ["secret-tool", "clear", "service", "futo-notes"]
-  }
-
-  // Bump the persisted generation and drop the cached session token, so an
-  // in-flight login cannot write a token after logout.
+  // Clear the stored password, bump the persisted generation, and drop the
+  // cached session token. The result is awaited before the panel logs out.
   Process {
     id: logoutProc
     command: ["python3", root.scriptPath]
     stdinEnabled: true
     onStarted: write('{"action": "logout"}\n')
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var res = ({})
+        try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
+        root.finishLogout(res.ok === true)
+      }
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      // If the helper dies without a result, treat the logout as failed.
+      if (root.logoutPending)
+        root.finishLogout(false)
+    }
   }
 
   ShellIpc {
