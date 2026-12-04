@@ -183,14 +183,12 @@ def load_session(server_url):
         # A session is only usable if it was written for the current
         # generation. If logout bumped the generation but failed to delete the
         # file, the retained token must still be treated as ineligible.
+        # A stale file is left in place (not unlinked) here: removing it
+        # without the session lock could race a concurrent login that has just
+        # published a fresh session. The next save or logout replaces/removes it.
         if (data.get("serverUrl") == server_url and data.get("token")
                 and data.get("generation") == read_epoch()):
             return data
-        # Stale or malformed: drop it (best effort) so it is not reused.
-        try:
-            clear_session()
-        except OSError:
-            pass
     except Exception:
         pass
     return {}
