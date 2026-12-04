@@ -23,6 +23,7 @@ https://notes.futo.tech/docs/sync-api/
 """
 
 import hashlib
+import fcntl
 import json
 import os
 import subprocess
@@ -106,32 +107,73 @@ def read_epoch():
         return 0
 
 
-def bump_epoch():
-    """Atomically increment the persisted generation and return the new value."""
+def _session_lock():
+    """Acquire an exclusive interprocess lock guarding session state.
+
+    Both a login's token write and logout's generation bump + token removal
+    run under this lock, so the epoch check and token replacement cannot be
+    split by a logout in between.
+    """
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(STATE_DIR, "futo-notes-session.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _session_unlock(fd):
     try:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        new = read_epoch() + 1
-        fd, tmp = tempfile.mkstemp(
-            dir=STATE_DIR, prefix=".futo-notes-epoch-", suffix=".tmp"
-        )
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def bump_epoch():
+    """Atomically increment the persisted generation and return the new value.
+
+    Raises on failure so the caller can report a failed logout.
+    """
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    new = read_epoch() + 1
+    fd, tmp = tempfile.mkstemp(
+        dir=STATE_DIR, prefix=".futo-notes-epoch-", suffix=".tmp"
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(str(new))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SESSION_EPOCH_FILE)
+    finally:
+        if fd >= 0:
+            os.close(fd)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                fd = -1
-                f.write(str(new))
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, SESSION_EPOCH_FILE)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        return new
-    except Exception:
-        return 0
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return new
+
+
+def do_logout():
+    """Bump the generation and drop the session, atomically under the lock.
+
+    Returns (ok, error). A failed generation write is reported instead of
+    being swallowed, because it would let a stale token survive.
+    """
+    try:
+        fd = _session_lock()
+    except Exception as e:
+        return False, "Could not lock session state: %s" % e
+    try:
+        bump_epoch()
+        clear_session()
+        return True, ""
+    except Exception as e:
+        return False, "Could not write logout: %s" % e
+    finally:
+        _session_unlock(fd)
 
 
 def load_session(server_url):
@@ -147,21 +189,27 @@ def load_session(server_url):
 
 def save_session(server_url, token, collection_id):
     try:
+        fd = _session_lock()
+    except Exception:
+        # A missing cache only costs one extra login.
+        return
+    try:
         # A logout during this run bumped the generation; do not persist a
-        # token that a later logout has already invalidated.
+        # token that a later logout has already invalidated. The check runs
+        # under the same lock logout uses, so it cannot be split from the
+        # replace below.
         if read_epoch() != _START_EPOCH:
             return
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
         # mkstemp gives a random name, O_EXCL and mode 0600, so a pre-created
         # symlink or a leftover file with looser permissions cannot redirect
         # or expose the token.
-        fd, tmp = tempfile.mkstemp(
+        fd2, tmp = tempfile.mkstemp(
             dir=STATE_DIR, prefix=".futo-notes-session-", suffix=".tmp"
         )
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                fd = -1  # the file object owns the descriptor now
+            os.fchmod(fd2, 0o600)
+            with os.fdopen(fd2, "w", encoding="utf-8") as f:
+                fd2 = -1  # the file object owns the descriptor now
                 json.dump({
                     "serverUrl": server_url,
                     "token": token,
@@ -172,8 +220,8 @@ def save_session(server_url, token, collection_id):
             os.replace(tmp, SESSION_FILE)
             os.chmod(SESSION_FILE, 0o600)
         finally:
-            if fd >= 0:
-                os.close(fd)
+            if fd2 >= 0:
+                os.close(fd2)
             try:
                 os.unlink(tmp)
             except OSError:
@@ -181,6 +229,8 @@ def save_session(server_url, token, collection_id):
     except Exception:
         # A missing cache only costs one extra login.
         pass
+    finally:
+        _session_unlock(fd)
 
 
 def clear_session():
@@ -691,11 +741,14 @@ def main():
     action = payload.get("action") or "sync"
 
     # Logout needs no server or password: it bumps the persisted generation and
-    # removes the session, so a racing login cannot write a token afterwards.
+    # removes the session under the same lock login uses, so a racing login
+    # cannot publish a token afterwards.
     if action == "logout":
-        bump_epoch()
-        clear_session()
-        print(json.dumps({"ok": True}))
+        ok, err = do_logout()
+        if ok:
+            print(json.dumps({"ok": True}))
+        else:
+            print(json.dumps({"ok": False, "error": err}))
         return
 
     if not server_url:

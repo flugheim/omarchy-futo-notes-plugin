@@ -140,8 +140,9 @@ automatically after a short pause.
 - The vault-key KDF iteration count from the server is capped, and the panel
   stops a sync helper that runs longer than 30 seconds.
 - Logging out invalidates any in-flight or queued work and bumps a persisted
-  generation, so late replies are discarded and an in-flight login cannot write
-  a session token afterwards. The connection test never persists a session.
+  generation under an interprocess lock, so late replies are discarded and an
+  in-flight login cannot publish a session token afterwards. The connection
+  test never persists a session.
 - Note text is rendered as plain text, never as markup, so a synced note cannot
   load remote images or otherwise act as rich content.
 - Decryption happens locally. The server only ever sees ciphertext.
