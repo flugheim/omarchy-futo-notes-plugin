@@ -133,7 +133,8 @@ automatically after a short pause.
   so toggling checkboxes does not sign in again on every save.
 - The sync server URL must use `https://`. Plain `http://` is refused except on
   loopback (`localhost`, `127.0.0.1`, `::1`), because the sync password also
-  unlocks the vault.
+  unlocks the vault. Requests ignore the environment's HTTP proxy, so the
+  password is never sent to a proxy.
 - Redirects are followed only within the same origin, and response bodies are
   capped, so a server cannot redirect the session token elsewhere or exhaust
   memory.

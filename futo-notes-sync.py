@@ -356,7 +356,13 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(NoRedirectHandler)
+_OPENER = urllib.request.build_opener(
+    # Never route requests through the environment's HTTP proxy. The sync
+    # password is also the vault-key password, and a loopback URL sent through
+    # a proxy would hand that password to the proxy.
+    urllib.request.ProxyHandler({}),
+    NoRedirectHandler,
+)
 
 
 def request(method, url, token=None, body=None, raw=False, timeout=20,
