@@ -1348,13 +1348,12 @@ Panel {
                 wrapMode: Text.Wrap
                 onTextChanged: root.editorContent = text
 
-                // Qt's TextInput reads the clipboard on the UI thread
-                // (canPaste is recomputed from the clipboard when the
-                // clipboard changes) unless it is read-only. Keep the
-                // editor read-only while it does not have focus, so no
-                // uninvited clipboard read happens; paste input still goes
-                // through the bounded helper.
-                readOnly: !activeFocus
+                // A read-only TextInput neither recomputes canPaste from
+                // the clipboard (no clipboard read on the UI thread) nor
+                // pastes clipboard text, so nothing can read the clipboard
+                // through the accessibility paste path. Paste input goes
+                // through the bounded helper instead.
+                readOnly: true
 
                 // Never let TextArea read arbitrary clipboard data natively.
                 // The helper applies a byte cap and deadline off the UI thread.

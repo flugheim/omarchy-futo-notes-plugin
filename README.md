@@ -114,7 +114,7 @@ Bar interactions:
 The editor writes Markdown, so notes stay readable in FUTO Notes and in any
 other editor.
 
-- **Checklists** — click ☐ (or type `- [ ]`) to start a task. Pressing Enter
+- **Checklists** — click ☐ to start a task. Pressing Enter
   continues the list, and Enter on an empty task ends it.
 - **Lists and headings** — the toolbar inserts `- `, `1. ` and `## ` at the
   start of the line. Clicking the same button again removes the prefix.
