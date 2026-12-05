@@ -247,6 +247,17 @@ Panel {
 
   // ---------------------------------------------------------------- content blocks (checkbox support)
 
+  // Bound how much of a synced note is parsed and rendered. A hostile or
+  // merely huge note must not create a delegate for every line and stall or
+  // exhaust the shared shell.
+  readonly property int maxRenderedItems: 2000
+
+  function hasTruncatedBlock(blocks) {
+    for (var i = 0; i < blocks.length; i++)
+      if (blocks[i].type === "truncated") return true
+    return false
+  }
+
   function parseContentBlocks(content) {
     // Accept -, * and + bullets and both [x] and [X]; a missing space before
     // the text still counts as a task.
@@ -272,7 +283,8 @@ Panel {
     // Drop trailing blank lines first: otherwise every save grows the note by
     // one empty line, because the trailing "\n" becomes its own text block.
     var lines = String(content || "").replace(/(\r?\n)+$/, "").split("\n")
-    for (var i = 0; i < lines.length; i++) {
+    var limit = Math.min(lines.length, root.maxRenderedItems)
+    for (var i = 0; i < limit; i++) {
       var m = lines[i].match(TASK_RE)
       if (m) {
         flushText()
@@ -289,6 +301,9 @@ Panel {
     }
     flushText()
     flushTasks()
+    if (lines.length > limit) {
+      blocks.push({ type: "truncated", omitted: lines.length - limit })
+    }
     return blocks
   }
 
@@ -354,6 +369,9 @@ Panel {
   }
 
   function toggleTask(blockIdx, itemIdx) {
+    // Never toggle a truncated note: serializing its partial blocks would
+    // drop the omitted lines.
+    if (root.hasTruncatedBlock(root.contentBlocks)) return
     if (!root.contentBlocks || blockIdx < 0 || blockIdx >= root.contentBlocks.length) return
     var b = root.contentBlocks[blockIdx]
     if (b.type !== "tasks" || itemIdx < 0 || itemIdx >= b.items.length) return
@@ -374,6 +392,7 @@ Panel {
 
   function saveContentBlocks() {
     if (!root.selectedNote) return
+    if (root.hasTruncatedBlock(root.contentBlocks)) return
     root.editorSaving = true
     root.skipRefresh = true
     runSync({
@@ -1369,6 +1388,7 @@ Panel {
                 blocks: root.contentBlocks
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
+                interactive: !root.hasTruncatedBlock(root.contentBlocks)
                 onTaskToggled: function(blockIndex, itemIndex) {
                   root.toggleTask(blockIndex, itemIndex)
                 }

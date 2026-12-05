@@ -42,6 +42,18 @@ Column {
         width: parent.width
       }
 
+      Text {
+        visible: blockDelegate.modelData.type === "truncated"
+        text: "… and " + (blockDelegate.modelData.omitted || "many")
+              + " more line(s) — this note is too large to fully display."
+        textFormat: Text.PlainText
+        color: Qt.darker(root.foreground, 1.5)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+        width: parent.width
+      }
+
       Column {
         visible: blockDelegate.modelData.type === "tasks"
         width: parent.width
