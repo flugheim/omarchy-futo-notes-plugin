@@ -122,6 +122,9 @@ other editor.
 - **Preview** — ☰ renders the note the way the detail view shows it, including
   working checkboxes. ✎ returns to the source.
 - **Ctrl+S** saves, **Esc** leaves the editor.
+- **Size limits** — a note larger than the render bound (2,000 lines,
+  256 KiB, 4 KiB per line) is only partially loaded into the editor, and
+  saving it is disabled until the note is smaller.
 
 In the note detail view, click a checkbox to toggle it; the change is saved
 automatically after a short pause.

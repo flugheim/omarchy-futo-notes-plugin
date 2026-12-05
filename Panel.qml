@@ -45,6 +45,9 @@ Panel {
   property var editingNote: null   // null = new note
   property string editorPath: ""
   property string editorContent: ""
+  // True when the loaded editor content was cut off because the note is
+  // larger than the editor bound. Saving is disabled in that case.
+  property bool editorContentTruncated: false
   property string editorError: ""
   property bool editorPreview: false
   // Parsed only while the preview is shown, so typing stays cheap.
@@ -151,6 +154,7 @@ Panel {
     editingNote = null
     editorPath = uniqueUntitledPath()
     editorContent = ""
+    editorContentTruncated = false
     editorError = ""
     editorPreview = false
     confirmDelete = false
@@ -169,12 +173,58 @@ Panel {
     return "Untitled.md"
   }
 
+  // Bound the amount of note text loaded into the editor. A huge note must
+  // not stall the shell when the editor's TextArea receives it, so the
+  // editor only ever loads the bounded part of the content.
+  function boundEditorText(content) {
+    var text = String(content || "")
+    var parts = []
+    var total = 0
+    var start = 0
+    var truncated = false
+    while (start < text.length) {
+      if (parts.length >= root.maxRenderedItems || total >= root.maxRenderedChars) {
+        truncated = true
+        break
+      }
+      var nl = text.indexOf("\n", start)
+      if (nl === -1 || nl >= text.length) {
+        // Last line without a trailing newline.
+        var rest = text.slice(start)
+        if (rest.length > root.maxRenderedLineChars
+            || total + rest.length > root.maxRenderedChars) {
+          truncated = true
+          break
+        }
+        parts.push(rest)
+        break
+      }
+      var line = text.slice(start, nl)
+      if (line.length > root.maxRenderedLineChars
+          || total + line.length + 1 > root.maxRenderedChars) {
+        truncated = true
+        break
+      }
+      parts.push(line)
+      total += line.length + 1
+      start = nl + 1
+    }
+    if (!truncated) return { text: text, truncated: false }
+    return { text: parts.join("\n"), truncated: true }
+  }
+
   function editNote(note) {
     editorGeneration += 1
     editingNote = note
     editorPath = note.path || ""
-    editorContent = note.content || ""
-    editorError = ""
+    // Only load the bounded part of a huge note; saving is disabled when
+    // the load was cut off.
+    var bounded = root.boundEditorText(note.content || "")
+    editorContent = bounded.text
+    editorContentTruncated = bounded.truncated
+    editorError = bounded.truncated
+      ? "Note is too large: only the first part is loaded. Save is disabled."
+      : ""
     editorPreview = false
     confirmDelete = false
     editorOpen = true
@@ -186,12 +236,18 @@ Panel {
     editingNote = null
     editorPath = ""
     editorContent = ""
+    editorContentTruncated = false
     editorError = ""
     editorPreview = false
     confirmDelete = false
   }
 
   function saveNote() {
+    // Never save a truncated load: the omitted lines would be lost.
+    if (root.editorContentTruncated) {
+      editorError = "Note is too large to edit in full; save is disabled."
+      return
+    }
     var path = String(editorPath || "").trim()
     if (!path) { editorError = "Give the note a name (e.g. Note.md)"; return }
     if (!path.toLowerCase().endsWith(".md")) path += ".md"
@@ -543,6 +599,7 @@ Panel {
         editingNote = null
         editorPath = ""
         editorContent = ""
+        editorContentTruncated = false
         editorError = ""
         editorPreview = false
         errorMessage = ""
@@ -570,6 +627,7 @@ Panel {
         selectedNote = null
         editorPath = ""
         editorContent = ""
+        editorContentTruncated = false
         editorError = ""
         errorMessage = ""
         statusMessage = "Deleted."
@@ -690,6 +748,7 @@ Panel {
     editingNote = null
     editorPath = ""
     editorContent = ""
+    editorContentTruncated = false
     editorPreview = false
     confirmDelete = false
     formUrl = ""
@@ -1288,6 +1347,14 @@ Panel {
                 selectByMouse: true
                 wrapMode: Text.Wrap
                 onTextChanged: root.editorContent = text
+
+                // Qt's TextInput reads the clipboard on the UI thread
+                // (canPaste is recomputed from the clipboard when the
+                // clipboard changes) unless it is read-only. Keep the
+                // editor read-only while it does not have focus, so no
+                // uninvited clipboard read happens; paste input still goes
+                // through the bounded helper.
+                readOnly: !activeFocus
 
                 // Never let TextArea read arbitrary clipboard data natively.
                 // The helper applies a byte cap and deadline off the UI thread.
