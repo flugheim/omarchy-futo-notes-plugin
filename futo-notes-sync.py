@@ -82,24 +82,34 @@ def keyring_lookup(server_url):
 
 
 def keyring_clear():
-    """Remove every stored password for this service.
+    """Remove every stored password for this service and confirm it is gone.
 
-    secret-tool returns 0 when it clears an item. It returns 1 both when there
-    is nothing to clear (empty stderr) and on a keyring error (stderr message),
-    so only the empty-stderr exit-1 case counts as success.
+    `secret-tool clear` only removes unlocked items, so a locked matching item
+    can leave the password behind without surfacing an error. After clearing,
+    search for any remaining item and treat a non-empty result as failure.
     """
     try:
-        r = subprocess.run(
+        subprocess.run(
             ["secret-tool", "clear", "service", KEYRING_SERVICE],
             timeout=10, capture_output=True, text=True,
         )
     except Exception:
         return False
-    if r.returncode == 0:
-        return True
-    # Exit 1 with no output means nothing to clear; any other non-zero exit,
-    # or an error message on stderr, is a real failure that must be surfaced.
-    return r.returncode == 1 and (r.stderr or "").strip() == ""
+    try:
+        s = subprocess.run(
+            ["secret-tool", "search", "service", KEYRING_SERVICE],
+            timeout=10, capture_output=True, text=True,
+        )
+    except Exception:
+        return False
+    # A remaining item (even a locked one, whose attributes are still listed)
+    # means the password is not gone.
+    if (s.stdout or "").strip() != "":
+        return False
+    # If the search itself errored we cannot confirm absence; fail closed.
+    if s.returncode != 0 and (s.stderr or "").strip() != "":
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
