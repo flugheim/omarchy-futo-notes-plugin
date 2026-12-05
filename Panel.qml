@@ -747,9 +747,11 @@ Panel {
 
   // Clear the stored password, bump the persisted generation, and drop the
   // cached session token. The result is awaited before the panel logs out.
+  // `timeout` guarantees the helper dies even on unexpected hangs, so the
+  // panel can never wait forever.
   Process {
     id: logoutProc
-    command: ["python3", root.scriptPath]
+    command: ["timeout", "-k", "5", "30", "python3", root.scriptPath]
     stdinEnabled: true
     onStarted: write('{"action": "logout"}\n')
     stdout: StdioCollector {

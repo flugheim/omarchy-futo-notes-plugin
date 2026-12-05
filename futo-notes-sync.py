@@ -84,18 +84,22 @@ def keyring_lookup(server_url):
 def keyring_clear():
     """Remove every stored password for this service.
 
-    secret-tool returns 0 when it clears an item and 1 when there is nothing
-    to clear; both mean the password is gone, so both count as success.
+    secret-tool returns 0 when it clears an item. It returns 1 both when there
+    is nothing to clear (empty stderr) and on a keyring error (stderr message),
+    so only the empty-stderr exit-1 case counts as success.
     """
     try:
         r = subprocess.run(
             ["secret-tool", "clear", "service", KEYRING_SERVICE],
-            timeout=10,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, capture_output=True, text=True,
         )
-        return r.returncode in (0, 1)
     except Exception:
         return False
+    if r.returncode == 0:
+        return True
+    # Exit 1 with no output means nothing to clear; any other non-zero exit,
+    # or an error message on stderr, is a real failure that must be surfaced.
+    return r.returncode == 1 and (r.stderr or "").strip() == ""
 
 
 # --------------------------------------------------------------------------
@@ -123,9 +127,16 @@ SESSION_LOCK_TIMEOUT = 10.0
 
 
 def read_epoch():
+    # The epoch file is a small local integer. Refuse to read anything that is
+    # not a regular, reasonably sized file, so a malformed state path (a FIFO,
+    # a directory, a giant file) cannot block or over-read the helper.
     try:
+        if not os.path.isfile(SESSION_EPOCH_FILE):
+            return 0
+        if os.path.getsize(SESSION_EPOCH_FILE) > 32:
+            return 0
         with open(SESSION_EPOCH_FILE, "r", encoding="utf-8") as f:
-            return int(f.read().strip())
+            return int(f.read(32).strip())
     except Exception:
         return 0
 
