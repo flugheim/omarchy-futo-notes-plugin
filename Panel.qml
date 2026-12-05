@@ -280,12 +280,23 @@ Panel {
       tasks = null
     }
 
-    // Drop trailing blank lines first: otherwise every save grows the note by
-    // one empty line, because the trailing "\n" becomes its own text block.
-    var lines = String(content || "").replace(/(\r?\n)+$/, "").split("\n")
-    var limit = Math.min(lines.length, root.maxRenderedItems)
-    for (var i = 0; i < limit; i++) {
-      var m = lines[i].match(TASK_RE)
+    // Drop trailing blank lines without copying the string, then scan lines
+    // one at a time. Never materialise the whole note as a line array, so a
+    // huge note cannot stall the shell during allocation.
+    var text = String(content || "")
+    var end = text.length
+    while (end > 0 && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13))
+      end--
+
+    var start = 0
+    var processed = 0
+    while (start < end && processed < root.maxRenderedItems) {
+      var nl = text.indexOf("\n", start)
+      if (nl === -1 || nl >= end) nl = end
+      var line = text.slice(start, nl)
+      if (line.length > 0 && line.charCodeAt(line.length - 1) === 13)
+        line = line.slice(0, line.length - 1)  // strip a trailing \r (CRLF)
+      var m = line.match(TASK_RE)
       if (m) {
         flushText()
         if (!tasks) tasks = { type: "tasks", items: [] }
@@ -296,13 +307,19 @@ Panel {
         })
       } else {
         flushTasks()
-        textLines.push(lines[i])
+        textLines.push(line)
       }
+      processed++
+      start = nl + 1
     }
     flushText()
     flushTasks()
-    if (lines.length > limit) {
-      blocks.push({ type: "truncated", omitted: lines.length - limit })
+    if (start < end) {
+      var omitted = 1
+      for (var k = start; k < end; k++) {
+        if (text.charCodeAt(k) === 10) omitted++
+      }
+      blocks.push({ type: "truncated", omitted: omitted })
     }
     return blocks
   }
