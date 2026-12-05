@@ -22,6 +22,8 @@ Panel.qml  ──runs──▶  futo-notes-sync.py  ──HTTPS──▶  your s
 - `futo-notes-sync.py` — logs in, unwraps the vault key, downloads and decrypts
   every note, and prints JSON. It also reads/writes the password in the keyring
   and caches the session token.
+- `futo-notes-paste.py` — reads clipboard text for the editor with a 64 KiB cap
+  and a two-second deadline.
 - `Panel.qml` — the panel UI: setup form, notes list, note detail, editor.
 - `NoteContent.qml` — renders note text and checklists, shared by the detail
   view and the editor preview.
@@ -48,6 +50,7 @@ a frame of `[version][path length][path][content]`.
   ```bash
   sudo pacman -S libsecret
   ```
+- `wl-paste` (from `wl-clipboard`) for size- and time-limited editor pasting.
 
 ## Install
 

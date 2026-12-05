@@ -44,8 +44,7 @@ Column {
 
       Text {
         visible: blockDelegate.modelData.type === "truncated"
-        text: "… and " + (blockDelegate.modelData.omitted || "many")
-              + " more line(s) — this note is too large to fully display."
+        text: "… Remaining content omitted because the display limit was reached."
         textFormat: Text.PlainText
         color: Qt.darker(root.foreground, 1.5)
         font.family: root.fontFamily

@@ -25,6 +25,8 @@ Panel {
   // directory is called (id-based installs, local checkouts, …).
   readonly property string scriptPath:
     decodeURIComponent(String(Qt.resolvedUrl("futo-notes-sync.py")).replace(/^file:\/\//, ""))
+  readonly property string pasteScriptPath:
+    decodeURIComponent(String(Qt.resolvedUrl("futo-notes-paste.py")).replace(/^file:\/\//, ""))
 
   // ---------------------------------------------------------------- state
   property var settings: ({})
@@ -145,6 +147,7 @@ Panel {
 
   // ---------------------------------------------------------------- editor actions
   function newNote() {
+    editorGeneration += 1
     editingNote = null
     editorPath = uniqueUntitledPath()
     editorContent = ""
@@ -167,6 +170,7 @@ Panel {
   }
 
   function editNote(note) {
+    editorGeneration += 1
     editingNote = note
     editorPath = note.path || ""
     editorContent = note.content || ""
@@ -177,6 +181,7 @@ Panel {
   }
 
   function closeEditor() {
+    editorGeneration += 1
     editorOpen = false
     editingNote = null
     editorPath = ""
@@ -251,6 +256,8 @@ Panel {
   // merely huge note must not create a delegate for every line and stall or
   // exhaust the shared shell.
   readonly property int maxRenderedItems: 2000
+  readonly property int maxRenderedChars: 262144
+  readonly property int maxRenderedLineChars: 4096
 
   function hasTruncatedBlock(blocks) {
     for (var i = 0; i < blocks.length; i++)
@@ -280,20 +287,30 @@ Panel {
       tasks = null
     }
 
-    // Drop trailing blank lines without copying the string, then scan lines
-    // one at a time. Never materialise the whole note as a line array, so a
-    // huge note cannot stall the shell during allocation.
+    // Bound both the amount scanned and the length of an individual line.
+    // indexOf("\n") alone can traverse a multi-megabyte line, and counting
+    // omitted lines after the item limit scans all remaining input.
     var text = String(content || "")
-    var end = text.length
-    while (end > 0 && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13))
-      end--
-
     var start = 0
     var processed = 0
-    while (start < end && processed < root.maxRenderedItems) {
-      var nl = text.indexOf("\n", start)
-      if (nl === -1 || nl >= end) nl = end
-      var line = text.slice(start, nl)
+    var truncated = false
+    while (start < text.length && processed < root.maxRenderedItems
+           && start < root.maxRenderedChars) {
+      var lineEnd = start
+      var scanEnd = Math.min(text.length,
+                             start + root.maxRenderedLineChars,
+                             root.maxRenderedChars)
+      while (lineEnd < scanEnd && text.charCodeAt(lineEnd) !== 10) lineEnd++
+
+      var hasNewline = lineEnd < text.length && text.charCodeAt(lineEnd) === 10
+      var lineTooLong = !hasNewline && lineEnd < text.length
+                        && lineEnd - start >= root.maxRenderedLineChars
+      if (lineTooLong) {
+        truncated = true
+        break
+      }
+
+      var line = text.slice(start, lineEnd)
       if (line.length > 0 && line.charCodeAt(line.length - 1) === 13)
         line = line.slice(0, line.length - 1)  // strip a trailing \r (CRLF)
       var m = line.match(TASK_RE)
@@ -310,17 +327,13 @@ Panel {
         textLines.push(line)
       }
       processed++
-      start = nl + 1
+      start = hasNewline ? lineEnd + 1 : lineEnd
+      if (!hasNewline) break
     }
     flushText()
     flushTasks()
-    if (start < end) {
-      var omitted = 1
-      for (var k = start; k < end; k++) {
-        if (text.charCodeAt(k) === 10) omitted++
-      }
-      blocks.push({ type: "truncated", omitted: omitted })
-    }
+    if (truncated || start < text.length)
+      blocks.push({ type: "truncated" })
     return blocks
   }
 
@@ -434,6 +447,8 @@ Panel {
   property int activeEpoch: 0
   property int activeTestEpoch: 0
   property int keyringEpoch: 0
+  property int editorGeneration: 0
+  property int pasteGeneration: 0
 
   function noteById(id) {
     if (root.selectedNote && root.selectedNote.id === id) return root.selectedNote
@@ -721,6 +736,35 @@ Panel {
           root.errorMessage = "The sync helper exited with code " + code + "."
       }
     }
+  }
+
+  // Read clipboard data out of process with a byte cap and deadline, so Qt's
+  // native TextArea paste path cannot block the shared shell.
+  Process {
+    id: pasteProc
+    command: ["python3", root.pasteScriptPath]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.pasteGeneration !== root.editorGeneration
+            || !root.editorOpen || root.editorPreview) return
+        var result = ({})
+        try { result = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
+        if (result.ok !== true) {
+          root.editorError = result.error || "Could not read clipboard text."
+          return
+        }
+        var value = String(result.text || "")
+        if (!value) return
+        var start = editorTextArea.selectionStart
+        var end = editorTextArea.selectionEnd
+        if (start !== end) editorTextArea.remove(start, end)
+        editorTextArea.insert(start, value)
+        editorTextArea.cursorPosition = start + value.length
+        root.editorError = ""
+      }
+    }
+    stderr: StdioCollector { waitForEnd: true }
   }
 
   // A stuck helper (e.g. an absurd PBKDF2 count or a hanging server) must not
@@ -1245,9 +1289,21 @@ Panel {
                 wrapMode: Text.Wrap
                 onTextChanged: root.editorContent = text
 
+                // Never let TextArea read arbitrary clipboard data natively.
+                // The helper applies a byte cap and deadline off the UI thread.
+                ContextMenu.menu: null
+
                 Keys.priority: Keys.BeforeItem
                 Keys.onEscapePressed: root.closeEditor()
                 Keys.onPressed: function(event) {
+                  if (event.matches(StandardKey.Paste)) {
+                    event.accepted = true
+                    if (!pasteProc.running) {
+                      root.pasteGeneration = root.editorGeneration
+                      pasteProc.running = true
+                    }
+                    return
+                  }
                   // Ctrl+S saves, and Enter continues a checklist.
                   if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_S) {
                     root.saveNote()
@@ -1273,6 +1329,13 @@ Panel {
                     insert(lineEnd, add)
                     cursorPosition = lineEnd + add.length
                   }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  acceptedButtons: Qt.MiddleButton
+                  z: 1
+                  onPressed: function(mouse) { mouse.accepted = true }
                 }
               }
 

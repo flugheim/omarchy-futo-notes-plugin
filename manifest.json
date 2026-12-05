@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "flugheim.futo-notes",
   "name": "Futo Notes",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "author": "Kenneth Flugheim",
   "description": "Read your end-to-end encrypted Futo Notes from a self-hosted sync server",
   "kinds": [
