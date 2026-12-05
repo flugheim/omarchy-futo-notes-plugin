@@ -102,14 +102,12 @@ def keyring_clear():
         )
     except Exception:
         return False
-    # A remaining item (even a locked one, whose attributes are still listed)
-    # means the password is not gone.
-    if (s.stdout or "").strip() != "":
+    # A search that did not exit cleanly (terminated, errored) cannot prove
+    # absence, so fail closed rather than treating empty output as success.
+    if s.returncode != 0:
         return False
-    # If the search itself errored we cannot confirm absence; fail closed.
-    if s.returncode != 0 and (s.stderr or "").strip() != "":
-        return False
-    return True
+    # Empty output means no matching item remains.
+    return (s.stdout or "").strip() == ""
 
 
 # --------------------------------------------------------------------------
