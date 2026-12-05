@@ -615,12 +615,12 @@ Panel {
     logoutProc.running = true
   }
 
-  function finishLogout(ok) {
+  function finishLogout(ok, error) {
     if (!logoutPending) return
     logoutPending = false
     statusMessage = ""
     if (!ok) {
-      errorMessage = "Logout failed — the stored password or session could not be cleared."
+      errorMessage = error || "Logout failed — the stored password or session could not be cleared."
       return
     }
     // Invalidate any in-flight or queued work now that the session is gone.
@@ -757,14 +757,14 @@ Panel {
       onStreamFinished: {
         var res = ({})
         try { res = JSON.parse(String(text || "").trim() || "{}") } catch (e) {}
-        root.finishLogout(res.ok === true)
+        root.finishLogout(res.ok === true, res.error || "")
       }
     }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(code) {
       // If the helper dies without a result, treat the logout as failed.
       if (root.logoutPending)
-        root.finishLogout(false)
+        root.finishLogout(false, "")
     }
   }
 

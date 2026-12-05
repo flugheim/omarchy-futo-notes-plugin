@@ -29,6 +29,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import urllib.error
 import urllib.parse
@@ -116,6 +117,10 @@ SESSION_EPOCH_FILE = os.path.join(STATE_DIR, "futo-notes-epoch")
 # Captured once per helper run, before any session write could happen.
 _START_EPOCH = 0
 
+# How long a helper may wait for the interprocess session lock before giving
+# up. A stuck peer must not block logout indefinitely.
+SESSION_LOCK_TIMEOUT = 10.0
+
 
 def read_epoch():
     try:
@@ -125,18 +130,27 @@ def read_epoch():
         return 0
 
 
-def _session_lock():
+def _session_lock(timeout=SESSION_LOCK_TIMEOUT):
     """Acquire an exclusive interprocess lock guarding session state.
 
     Both a login's token write and logout's generation bump + token removal
     run under this lock, so the epoch check and token replacement cannot be
-    split by a logout in between.
+    split by a logout in between. Waits at most `timeout` seconds and raises
+    TimeoutError so a stuck peer cannot block logout forever.
     """
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     lock_path = os.path.join(STATE_DIR, "futo-notes-session.lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise TimeoutError("session lock timeout")
+            time.sleep(0.05)
 
 
 def _session_unlock(fd):
@@ -183,6 +197,8 @@ def do_logout():
     """
     try:
         fd = _session_lock()
+    except TimeoutError:
+        return False, "Timed out waiting for the session lock — try logging out again."
     except Exception as e:
         return False, "Could not lock session state: %s" % e
     try:

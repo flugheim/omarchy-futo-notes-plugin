@@ -146,7 +146,9 @@ automatically after a short pause.
   that survives a failed deletion is still rejected, because its stored
   generation no longer matches. Logout waits for the helper to confirm both
   the keyring and the session are cleared and surfaces a failure instead of
-  pretending to log out. The connection test never persists a session.
+  pretending to log out. The session lock is waited on for at most 10 seconds,
+  after which logout reports a retryable failure. The connection test never
+  persists a session.
 - Note text is rendered as plain text, never as markup, so a synced note cannot
   load remote images or otherwise act as rich content.
 - Decryption happens locally. The server only ever sees ciphertext.
